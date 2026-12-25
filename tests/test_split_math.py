@@ -290,55 +290,70 @@ def test_compute_split_rejects_invalid_inputs(kwargs):
         )
 
 
-def test_constants_env_parsing_and_koyeb_untouched(monkeypatch):
-    for var in (
-        "APP_PUBLIC_URL",
-        "LLM_PROVIDER",
-        "LLM_MODEL",
-        "LLM_REASONING_EFFORT",
-        "LLM_TIMEOUT_SECONDS",
-        "GEMINI_API_KEY",
-        "OPENAI_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "DEEPSEEK_BASE_URL",
-    ):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("KOYEB_PUBLIC_LINK", "https://existing-koyeb.example.com")
+def test_constants_env_parsing_and_koyeb_untouched():
+    was_loaded = "constants" in sys.modules
+    constants_mod = sys.modules.get("constants")
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("dotenv.load_dotenv", lambda *args, **kwargs: False)
+            for var in (
+                "APP_PUBLIC_URL",
+                "LLM_PROVIDER",
+                "LLM_MODEL",
+                "LLM_REASONING_EFFORT",
+                "LLM_TIMEOUT_SECONDS",
+                "GEMINI_API_KEY",
+                "OPENAI_API_KEY",
+                "DEEPSEEK_API_KEY",
+                "DEEPSEEK_BASE_URL",
+            ):
+                mp.delenv(var, raising=False)
+            mp.setenv("KOYEB_PUBLIC_LINK", "https://existing-koyeb.example.com")
 
-    import constants
+            import constants as constants_mod
 
-    importlib.reload(constants)
-    assert constants.KOYEB_PUBLIC_LINK == "https://existing-koyeb.example.com"
-    assert constants.APP_PUBLIC_URL == ""
-    assert constants.LLM_PROVIDER == "gemini"
-    assert constants.LLM_MODEL == ""
-    assert constants.LLM_REASONING_EFFORT == ""
-    assert constants.LLM_TIMEOUT_SECONDS == 45.0
-    assert constants.GEMINI_API_KEY == ""
-    assert constants.OPENAI_API_KEY == ""
-    assert constants.DEEPSEEK_API_KEY == ""
-    assert constants.DEEPSEEK_BASE_URL == "https://api.deepseek.com"
-    assert constants.SESSION_TTL_SECONDS == 2 * 60 * 60
+            importlib.reload(constants_mod)
+            assert constants_mod.KOYEB_PUBLIC_LINK == "https://existing-koyeb.example.com"
+            assert constants_mod.APP_PUBLIC_URL == ""
+            assert constants_mod.LLM_PROVIDER == "gemini"
+            assert constants_mod.LLM_MODEL == ""
+            assert constants_mod.LLM_REASONING_EFFORT == ""
+            assert constants_mod.LLM_TIMEOUT_SECONDS == 45.0
+            assert constants_mod.GEMINI_API_KEY == ""
+            assert constants_mod.OPENAI_API_KEY == ""
+            assert constants_mod.DEEPSEEK_API_KEY == ""
+            assert constants_mod.DEEPSEEK_BASE_URL == "https://api.deepseek.com"
+            assert constants_mod.SESSION_TTL_SECONDS == 2 * 60 * 60
 
-    monkeypatch.setenv("APP_PUBLIC_URL", " https://bot.example.com/ ")
-    monkeypatch.setenv("LLM_PROVIDER", "  OpenAI ")
-    monkeypatch.setenv("LLM_MODEL", " gpt-5-mini ")
-    monkeypatch.setenv("LLM_REASONING_EFFORT", " low ")
-    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "not-a-float")
-    monkeypatch.setenv("DEEPSEEK_BASE_URL", " https://custom.deepseek.example ")
-    importlib.reload(constants)
+            mp.setenv("APP_PUBLIC_URL", " https://bot.example.com/ ")
+            mp.setenv("LLM_PROVIDER", "  OpenAI ")
+            mp.setenv("LLM_MODEL", " gpt-5-mini ")
+            mp.setenv("LLM_REASONING_EFFORT", " low ")
+            mp.setenv("LLM_TIMEOUT_SECONDS", "not-a-float")
+            mp.setenv("DEEPSEEK_BASE_URL", " https://custom.deepseek.example ")
+            importlib.reload(constants_mod)
 
-    assert constants.APP_PUBLIC_URL == "https://bot.example.com"
-    assert constants.LLM_PROVIDER == "openai"
-    assert constants.LLM_MODEL == "gpt-5-mini"
-    assert constants.LLM_REASONING_EFFORT == "low"
-    assert constants.LLM_TIMEOUT_SECONDS == 45.0
-    assert constants.DEEPSEEK_BASE_URL == "https://custom.deepseek.example"
-    assert constants.KOYEB_PUBLIC_LINK == "https://existing-koyeb.example.com"
+            assert constants_mod.APP_PUBLIC_URL == "https://bot.example.com"
+            assert constants_mod.LLM_PROVIDER == "openai"
+            assert constants_mod.LLM_MODEL == "gpt-5-mini"
+            assert constants_mod.LLM_REASONING_EFFORT == "low"
+            assert constants_mod.LLM_TIMEOUT_SECONDS == 45.0
+            assert constants_mod.DEEPSEEK_BASE_URL == "https://custom.deepseek.example"
+            assert constants_mod.KOYEB_PUBLIC_LINK == "https://existing-koyeb.example.com"
 
-    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "60.5")
-    importlib.reload(constants)
-    assert constants.LLM_TIMEOUT_SECONDS == 60.5
+            mp.setenv("LLM_TIMEOUT_SECONDS", "60.5")
+            importlib.reload(constants_mod)
+            assert constants_mod.LLM_TIMEOUT_SECONDS == 60.5
+    finally:
+        if was_loaded and constants_mod is not None:
+            importlib.reload(constants_mod)
+        elif not was_loaded:
+            sys.modules.pop("constants", None)
+
+    assert (
+        "constants" not in sys.modules
+        or sys.modules["constants"].APP_PUBLIC_URL != "https://bot.example.com"
+    )
 
 
 def test_split_math_does_not_import_firebase_manager():
