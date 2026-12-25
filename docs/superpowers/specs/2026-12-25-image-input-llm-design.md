@@ -2,7 +2,7 @@
 
 **Issue:** [#3 — Image Input with LLM](https://github.com/Jaga7419487/DiscordPaymentBot/issues/3)
 **Date:** 2026-12-25
-**Status:** Draft (pending user approval)
+**Status:** Approved
 
 ---
 
@@ -127,6 +127,7 @@ Keep `KOYEB_PUBLIC_LINK` unchanged for `src/ping_worker.py`. Add:
 | `APP_PUBLIC_URL` | For image flow | `""` | Base URL of **this** bot instance used to build `/session/{session_id}` links (trailing slash stripped). |
 | `LLM_PROVIDER` | No | `"gemini"` | Active provider: `"gemini"`, `"openai"`, or `"deepseek"`. |
 | `LLM_MODEL` | No | Provider default | Optional model ID override for the active provider. |
+| `LLM_REASONING_EFFORT` | No | `""` | Optional reasoning effort (`"none"` / `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`). When unset, omitted so each model uses its default. |
 | `LLM_TIMEOUT_SECONDS` | No | `45` | Timeout (seconds) for downloading the image / calling the Vision LLM. |
 | `GEMINI_API_KEY` | If `gemini` | `""` | API key for Google Gemini (`google-genai`). |
 | `OPENAI_API_KEY` | If `openai` | `""` | API key for OpenAI (`openai`). |
@@ -190,7 +191,8 @@ Keep `KOYEB_PUBLIC_LINK` unchanged for `src/ping_worker.py`. Add:
   },
   "llmMeta": {
     "provider": "gemini",
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.5-flash-lite",
+    "reasoningEffort": null,
     "latencyMs": 3120
   },
   "error": null,
@@ -208,27 +210,31 @@ Keep `KOYEB_PUBLIC_LINK` unchanged for `src/ping_worker.py`. Add:
 
 New package `src/llm/`:
 - `models.py`: Pydantic schemas:
-  - `ExtractedItem(id: str, name: str, price: float)` (`price > 0`)
+  - `ExtractedItem(id: str, name: str, price: float)` — finite non-zero (`price != 0`; negative values represent discounts, coupons, or rebates such as `-20.0`).
   - `ReceiptExtraction(title: str, currency: str, service_charge_detected: bool, items: list[ExtractedItem])`
-  - `ExtractionResult(extraction: ReceiptExtraction, provider: str, model: str, latency_ms: int)`
+  - `ExtractionResult(extraction: ReceiptExtraction, provider: str, model: str, reasoning_effort: str | None, latency_ms: int)`
 - `prompt.py`: Shared system/user prompt instructions enforcing:
+  - Explicitly include the word `"JSON"` in the prompt (required by DeepSeek's `json_object` mode).
   - Extract short merchant/receipt title (empty string if unreadable).
   - Detect 3-letter ISO currency code (e.g. `HKD`, `JPY`, `CNY`, `GBP`, `USD`, `TWD`, `EUR`; default `HKD` if ambiguous).
   - Set `service_charge_detected = true` when the receipt explicitly includes a ~10% service charge line (e.g. `10% SC`, `Service Charge`, `加一`, `服務費`).
-  - List purchasable line items only — **exclude** subtotal, tax, service charge, discount, rounding, tip, payment method, and grand total lines. *(Note: current scope mirrors the bot's existing `+10%` service charge model and positive item prices; pending user confirmation if discounts/custom tax/tip are needed.)*
+  - Extract purchasable line items and **discounts/coupons/rebates as negative-price items** (e.g., `{"name": "Member Discount", "price": -20.0}`). Still **exclude** subtotal, service charge (handled by `service_charge_detected` / `+10%` toggle), payment method, change, and grand total lines.
   - When a line has a small integer quantity `2–5` and the unit price is unambiguous (either printed or `line_total / qty` cleanly divides), expand it into separate rows at the unit price so individuals can claim their own items easily; otherwise keep the line total as a single row (e.g., `"Sushi Platter x6"` or weight-based items).
-- `providers.py`: Unified async interface `extract_receipt(image_bytes: bytes, mime_type: str, provider: str | None = None, model: str | None = None, timeout_seconds: float | None = None) -> ExtractionResult`.
-  - **`gemini`:** `google-genai` SDK (`google.genai.Client(api_key=...)`, async via `client.aio.models.generate_content`), default model `gemini-2.5-flash`, structured JSON output using `response_mime_type="application/json"` and `response_schema`.
-  - **`openai`:** `openai` `AsyncOpenAI(api_key=...)`, default model `gpt-4o-mini`, base64 data URL image input, `response_format={"type": "json_object"}` (or structured schema), validated through Pydantic.
-  - **`deepseek`:** `openai` `AsyncOpenAI(api_key=..., base_url=DEEPSEEK_BASE_URL)` (default `"https://api.deepseek.com"`), default model `deepseek-flash` (DeepSeek's GA native multimodal model supporting OpenAI-compatible base64 `image_url` input), `response_format={"type": "json_object"}`, validated through Pydantic (strip markdown code fences defensively if present before JSON parsing). *(Our call: if a compatible endpoint rejects `response_format`, fail with a clear message or verify in `scripts/test_llm.py`.)*
+- `providers.py`: Unified async interface `extract_receipt(image_bytes: bytes, mime_type: str, provider: str | None = None, model: str | None = None, reasoning_effort: str | None = None, timeout_seconds: float | None = None) -> ExtractionResult`.
+  - Normalized `reasoning_effort` values (case-insensitive; `"off"` is normalized to `"none"`; empty/unset stays `None`): `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Invalid values raise `LLMConfigError`.
+  - **`gemini`:** `google-genai` SDK (`google.genai.Client(api_key=...)`, async via `client.aio.models.generate_content`), default model **`gemini-3.5-flash-lite`** (GA fast multimodal extraction model replacing retired `gemini-2.5-flash`), structured JSON output using `response_mime_type="application/json"` and `response_schema`. Omit `temperature`. When `reasoning_effort` is set:
+    - Gemini 3+ / 4+ models (not starting with `gemini-2.`): pass `types.ThinkingConfig(thinking_level=...)` mapping `none`/`minimal` → `"MINIMAL"`, `low` → `"LOW"`, `medium` → `"MEDIUM"`, `high` → `"HIGH"`, `xhigh` → `"XHIGH"`, `max` → `"HIGH"`.
+    - Legacy Gemini 2.5 models (`gemini-2.5-*`): pass `types.ThinkingConfig(thinking_budget=...)` mapping `none` → `0`, `minimal` → `512`, `low` → `1024`, `medium` → `4096`, `high`/`xhigh`/`max` → `8192` (never pass both `thinking_level` and `thinking_budget`).
+  - **`openai`:** `openai` `AsyncOpenAI(api_key=...)`, default model **`gpt-5-mini`** (natively supports vision + `reasoning_effort`), base64 data URL image input, `response_format={"type": "json_object"}`, validated through Pydantic. Omit `temperature`. When `reasoning_effort` is set, pass `reasoning_effort=<normalized>` directly on `chat.completions.create(...)`; when unset, omit it completely (so non-reasoning overrides like `gpt-4o-mini` also work).
+  - **`deepseek`:** `openai` `AsyncOpenAI(api_key=..., base_url=DEEPSEEK_BASE_URL)` (default `"https://api.deepseek.com"`), default model **`deepseek-flash`** (DeepSeek-V4.1-Flash, native multimodal), base64 data URL image input, `response_format={"type": "json_object"}`, validated through Pydantic (strip markdown code fences defensively if present before JSON parsing). When `reasoning_effort` is unset, omit both `thinking` and `reasoning_effort` (uses model default). When `"none"`/`"off"`, pass `extra_body={"thinking": {"type": "disabled"}}` without `reasoning_effort`. When `"minimal"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`/`"max"`, map `"minimal"` → `"low"` and pass `extra_body={"thinking": {"type": "enabled"}}` + `reasoning_effort=<mapped>`. *(Our call: if a compatible endpoint rejects `response_format`, fail with a clear message or verify in `scripts/test_llm.py`.)*
   - All providers validate the active API key before making a request and raise a clear `LLMConfigError` if missing.
 - **Dependencies to add to `pyproject.toml` (via `uv`):** `google-genai` and `openai` (note: `pydantic` is already pulled in transitively by `fastapi`, add explicitly if imported directly; bump `httpx` if required by `uv` resolution).
 
 **CLI test script (`scripts/test_llm.py`):**
-- Usage: `uv run python scripts/test_llm.py path/to/receipt.jpg [--provider gemini --provider deepseek] [--model <override>]`
+- Usage: `uv run python scripts/test_llm.py path/to/receipt.jpg [--provider gemini --provider deepseek] [--model <override>] [--reasoning-effort low]`
 - Reads `.env` automatically (via `python-dotenv`) without importing `src/firebase_manager.py` or `src/constants.py` (which eagerly raises if Discord/Firebase env vars are unset — `scripts/test_llm.py` only needs the LLM API key(s)).
 - Note for builder: keep `src/llm/` free of imports from `src/constants.py` or `src/firebase_manager.py` so `scripts/test_llm.py` runs standalone with only LLM env vars.
-- Prints for each requested provider: provider name, model ID, latency in ms, extracted JSON (pretty-printed), item sum check, or error message.
+- Prints for each requested provider: provider name, model ID, `reasoning_effort`, latency in ms, extracted JSON (pretty-printed), item sum check, or error message.
 
 ### 6.5 FastAPI Endpoints & Submission Pipeline (`src/backend.py`, `src/session_manager.py`)
 
@@ -269,12 +275,13 @@ New package `src/llm/`:
 2. **Server-side validation & math (inside `try`; on validation error, revert status back to previous `READY`/`ERROR` and return `400`):**
    - `payer` must exist in `payment_logic.user_list`.
    - `currency` uppercased must exist in `SUPPORTED_CURRENCY`.
-   - `items` must be non-empty; each item must have finite `price > 0` and at least one valid owner in `user_list` (deduplicate owners per item).
+   - `items` must be non-empty; each item must have finite non-zero `price` (`price != 0`; negative allowed for discounts/coupons/rebates) and at least one valid owner in `user_list` (deduplicate owners per item).
    - Split each item equally across its deduplicated owners: `share = item.price / len(owners)`.
-   - Accumulate per-owner totals; exclude `payer` (you cannot owe yourself).
+   - Accumulate per-owner net subtotals; exclude `payer` (you cannot owe yourself).
+   - If **any non-payer debtor's net subtotal is `< 0`**, revert session status (`SUBMITTING` → previous `READY`/`ERROR`) and return `400 Bad Request` naming the debtor so accidental misassigned discounts never silently drop money or invert debts.
    - Apply service charge (`* 1.1` if `serviceCharge` is `True`) and convert currency using `exchange_currency(currency, 1.0)` **called once for the whole submission** when `currency != UNIFIED_CURRENCY` (avoiding N duplicate API calls to Open Exchange Rates).
-   - Round each debtor's final HKD amount to `ROUND_OFF_DP` (3 d.p.). Drop debtors whose rounded amount is `<= 0`.
-   - Require at least 1 debtor with amount `> 0` (otherwise revert status and return `400`).
+   - Round each debtor's final HKD amount to `ROUND_OFF_DP` (3 d.p.). Skip debtors whose rounded net amount is `0` (settled by discounts).
+   - Require at least 1 debtor with final HKD amount `> 0` (otherwise revert status and return `400`).
 3. **Apply payment records & logs:**
    - Reason string: `title.strip()` (truncated reasonably, e.g. 120 chars) or `"receipt split"` if blank, formatted via existing `build_reason_text(...)`.
    - Currency text via existing `build_currency_text(currency, exchange_rate)`.
@@ -314,10 +321,10 @@ Files:
 | Paid by: (jaga) [larry] [741] ... |  <- Independently scrollable area
 | [Ichiran Ramen]  [HKD v] [+10% ✓] |
 | --------------------------------- |
-| [ Tonkotsu Ramen     ] [ 98.0 ] x |
+| [ Tonkotsu Ramen  ] [+] [98.0] x  |
 | (jaga) (larry) [741] [sdr] [All]  |
 | --------------------------------- |
-| [ Gyoza              ] [ 42.0 ] x |
+| [ Member Discount ] [−] [20.0] x  |  <- Subtle discount tint when negative
 | [jaga] (larry) (741) [sdr] [All]  |
 | [ + Add item ]                    |
 +-----------------------------------+
@@ -329,8 +336,8 @@ Files:
 - **Image gestures:** Native pointer-event pan & pinch-zoom (plus `-` / `+` / `Reset` buttons) with `touch-action: none` on the image canvas so zooming the photo never scrolls the form pane.
 - **Payer selection:** Flat wrapped pill buttons showing `users` from the session, pre-selecting `defaultPayer` (if present).
 - **Currency dropdown:** Common currencies pinned at top (`HKD`, `JPY`, `CNY`, `TWD`, `USD`, `GBP`, `EUR`, `SGD`, `KRW`, `THB`, `AUD`, `CAD`) followed by the remaining currencies returned from the backend (`supportedCurrencies` field on session GET/SSE response — avoids committing a `.json` file or duplicating `constants.py` in JS).
-- **Item cards:** Editable name input, numeric price input (`inputmode="decimal"`, `step="0.01"`), remove `×` button, and flat member owner pill chips plus an `All` toggle chip.
-- **Validation hints:** Highlight items with missing price or zero owners; disable **Submit** until payer is chosen, at least 1 valid item exists, every item has at least 1 owner, and at least 1 non-payer owes `> 0`.
+- **Item cards:** Editable name input, compact 1-tap `+` / `−` sign toggle button (so negative discounts work reliably on iOS Safari where `inputmode="decimal"` omits a minus key), numeric price input (`inputmode="decimal"`, parsing a typed leading `-` seamlessly as well), remove `×` button, and flat member owner pill chips plus an `All` toggle chip. Negative/discount items carry a subtle distinct visual tint.
+- **Validation hints:** Highlight items with missing/`0` price or zero owners, and show an inline error naming any non-payer debtor whose net total is `< 0`. Disable **Submit** until payer is chosen, at least 1 valid non-zero item exists, every item has at least 1 owner, no non-payer debtor has a negative net total, and at least 1 non-payer owes `> 0`. Debtors whose net total rounds to `0` are omitted from the "owes" count without error.
 - **Sticky footer & breakdown sheet:** Shows `N owe <payer> · <CUR> <total_owed>` (client preview; for non-HKD displays original currency and notes conversion to HKD happens on submit). Tapping the summary toggles an expandable breakdown drawer showing each debtor's calculated share.
 - **Desktop layout (`>= 900px`):** Two-column grid: left sticky zoomable receipt viewer (`~45%`), right scrollable form + inline live breakdown + Submit bar (`~55%`).
 
@@ -360,6 +367,7 @@ Files:
 - **Environment variables to set** (in `.env` locally and on Koyeb):
   - `APP_PUBLIC_URL` — this bot instance's public base URL (separate from `KOYEB_PUBLIC_LINK`).
   - `LLM_PROVIDER` — `gemini` (default), `openai`, or `deepseek`.
-  - `LLM_MODEL` — optional override if you want a model other than the default (`gemini-2.5-flash` / `gpt-4o-mini` / `deepseek-flash`).
+  - `LLM_MODEL` — optional override if you want a model other than the default (`gemini-3.5-flash-lite` / `gpt-5-mini` / `deepseek-flash`).
+  - `LLM_REASONING_EFFORT` — optional reasoning effort (`none` / `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Omit to use the model default.
   - API key for the provider(s) you want to use/test: `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY` (and optional `DEEPSEEK_BASE_URL` if not using `https://api.deepseek.com`).
-- **Testing providers locally:** Run `uv run python scripts/test_llm.py <receipt-image> --provider gemini --provider openai --provider deepseek` to compare outputs and latency.
+- **Testing providers locally:** Run `uv run python scripts/test_llm.py <receipt-image> --provider gemini --provider openai --provider deepseek --reasoning-effort low` to compare outputs and latency.
