@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -259,6 +260,7 @@ def test_extract_receipt_gemini_uses_thinking_level_for_3_plus(monkeypatch):
 
     fake_client = MagicMock()
     fake_client.aio.models.generate_content = AsyncMock(side_effect=fake_generate_content)
+    fake_client.aio.aclose = AsyncMock()
     monkeypatch.setattr("llm.providers.genai.Client", lambda api_key: fake_client)
 
     result = asyncio.run(
@@ -270,6 +272,8 @@ def test_extract_receipt_gemini_uses_thinking_level_for_3_plus(monkeypatch):
     assert captured["config"].thinking_config.thinking_budget is None
     assert result.provider == "gemini"
     assert result.extraction.items[0].id == "item_1"
+    fake_client.aio.aclose.assert_awaited_once()
+    fake_client.close.assert_called_once()
 
 
 def test_extract_receipt_gemini_2_5_uses_thinking_budget(monkeypatch):
@@ -284,6 +288,7 @@ def test_extract_receipt_gemini_2_5_uses_thinking_budget(monkeypatch):
 
     fake_client = MagicMock()
     fake_client.aio.models.generate_content = AsyncMock(side_effect=fake_generate_content)
+    fake_client.aio.aclose = AsyncMock()
     monkeypatch.setattr("llm.providers.genai.Client", lambda api_key: fake_client)
 
     result = asyncio.run(
@@ -299,6 +304,8 @@ def test_extract_receipt_gemini_2_5_uses_thinking_budget(monkeypatch):
     assert captured["config"].thinking_config.thinking_budget == 1024
     assert captured["config"].thinking_config.thinking_level is None
     assert result.model == "gemini-2.5-flash"
+    fake_client.aio.aclose.assert_awaited_once()
+    fake_client.close.assert_called_once()
 
 
 def test_extract_receipt_wraps_invalid_json_and_timeout_and_hides_api_key(monkeypatch):
@@ -307,6 +314,7 @@ def test_extract_receipt_wraps_invalid_json_and_timeout_and_hides_api_key(monkey
 
     fake_client = MagicMock()
     fake_client.aio.models.generate_content = AsyncMock(return_value=SimpleNamespace(text="not json"))
+    fake_client.aio.aclose = AsyncMock()
     monkeypatch.setattr("llm.providers.genai.Client", lambda api_key: fake_client)
     with pytest.raises(LLMError) as exc_info:
         asyncio.run(extract_receipt(b"raw", "image/jpeg", provider="gemini"))
@@ -324,9 +332,16 @@ def test_extract_receipt_wraps_invalid_json_and_timeout_and_hides_api_key(monkey
         raise RuntimeError(f"upstream failed with {secret}")
 
     fake_client.aio.models.generate_content = AsyncMock(side_effect=leaking_call)
+    fake_client.aio.aclose.reset_mock()
+    fake_client.close.reset_mock()
     with pytest.raises(LLMError) as exc_info:
         asyncio.run(extract_receipt(b"raw", "image/jpeg", provider="gemini"))
     assert secret not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    formatted = "".join(traceback.format_exception(exc_info.value))
+    assert secret not in formatted
+    fake_client.aio.aclose.assert_awaited_once()
+    fake_client.close.assert_called_once()
 
 
 def test_cli_parses_multiple_providers_and_reasoning_effort():

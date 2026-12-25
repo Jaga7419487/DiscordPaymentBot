@@ -141,6 +141,14 @@ def _sanitize_error_message(message: str, api_key: str) -> str:
     return message
 
 
+async def _maybe_close(target: object, method_name: str) -> None:
+    closer = getattr(target, method_name, None)
+    if callable(closer):
+        maybe_coro = closer()
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
+
+
 async def _call_gemini(
     image_bytes: bytes,
     mime_type: str,
@@ -149,22 +157,30 @@ async def _call_gemini(
     api_key: str,
 ) -> str:
     client = genai.Client(api_key=api_key)
-    thinking_dict = build_gemini_thinking_config(model, effort)
-    config_kwargs: dict = {
-        "system_instruction": SYSTEM_PROMPT,
-        "response_mime_type": "application/json",
-        "response_schema": ReceiptExtraction,
-    }
-    if thinking_dict is not None:
-        config_kwargs["thinking_config"] = types.ThinkingConfig(**thinking_dict)
-    config = types.GenerateContentConfig(**config_kwargs)
-    image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
-    response = await client.aio.models.generate_content(
-        model=model,
-        contents=[USER_PROMPT, image_part],
-        config=config,
-    )
-    return response.text or ""
+    try:
+        thinking_dict = build_gemini_thinking_config(model, effort)
+        config_kwargs: dict = {
+            "system_instruction": SYSTEM_PROMPT,
+            "response_mime_type": "application/json",
+            "response_schema": ReceiptExtraction,
+        }
+        if thinking_dict is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(**thinking_dict)
+        config = types.GenerateContentConfig(**config_kwargs)
+        image_part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
+        response = await client.aio.models.generate_content(
+            model=model,
+            contents=[USER_PROMPT, image_part],
+            config=config,
+        )
+        return response.text or ""
+    finally:
+        try:
+            aio_client = getattr(client, "aio", None)
+            if aio_client is not None:
+                await _maybe_close(aio_client, "aclose")
+        finally:
+            await _maybe_close(client, "close")
 
 
 async def _call_openai_compatible(
@@ -203,11 +219,7 @@ async def _call_openai_compatible(
         content = response.choices[0].message.content
         return content or ""
     finally:
-        close = getattr(client, "close", None)
-        if callable(close):
-            maybe_coro = close()
-            if inspect.isawaitable(maybe_coro):
-                await maybe_coro
+        await _maybe_close(client, "close")
 
 
 def _parse_and_number_extraction(raw_text: str, provider: str) -> ReceiptExtraction:
@@ -313,7 +325,7 @@ async def extract_receipt(
         sanitized = _sanitize_error_message(str(exc), api_key)
         raise LLMError(
             f"{resolved_provider} request failed ({type(exc).__name__}): {sanitized}"
-        ) from exc
+        ) from None
 
     latency_ms = int((time.perf_counter() - start) * 1000)
     extraction = _parse_and_number_extraction(raw_text, resolved_provider)
