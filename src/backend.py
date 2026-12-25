@@ -181,13 +181,20 @@ async def session_events_endpoint(session_id: str, request: Request):
                         )
                     except (SessionNotFoundError, SessionExpiredError):
                         return
-                    polled = serialize_session(polled_doc)
-                    polled_key = json.dumps(polled, sort_keys=True)
-                    if polled_key != last_emitted_key:
-                        last_emitted_key = polled_key
-                        yield f"event: session\ndata: {json.dumps(polled)}\n\n"
-                    if polled.get("status") != "PROCESSING":
-                        return
+                    except Exception:
+                        logger.warning(
+                            "Transient error polling session %s during SSE stream; continuing",
+                            session_id,
+                            exc_info=True,
+                        )
+                    else:
+                        polled = serialize_session(polled_doc)
+                        polled_key = json.dumps(polled, sort_keys=True)
+                        if polled_key != last_emitted_key:
+                            last_emitted_key = polled_key
+                            yield f"event: session\ndata: {json.dumps(polled)}\n\n"
+                        if polled.get("status") != "PROCESSING":
+                            return
 
                     now = time.monotonic()
                     if now - last_keepalive >= SSE_KEEPALIVE_INTERVAL_SECONDS:

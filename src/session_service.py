@@ -357,16 +357,11 @@ async def _post_discord_confirmation_and_schedule_undo(
     processed_txns: list[dict[str, Any]],
     submitted_by: str,
     ops: SimpleNamespace,
-) -> None:
+) -> list[str]:
     if bot is None:
         raise RuntimeError("Discord bot instance is not attached.")
 
     discord_info = session_doc.get("discordInfo") or {}
-    log_channel = await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
-    if log_channel is not None:
-        for txn in processed_txns:
-            await log_channel.send(txn["log_content"])
-
     update_blocks = [
         f"`{txn['log_content']}`\n-# Updated:\n{txn['update']}"
         for txn in processed_txns
@@ -415,6 +410,21 @@ async def _post_discord_confirmation_and_schedule_undo(
     undo_view.message = sent_msg
     channel_label = channel_to_text(channel)
 
+    log_warnings: list[str] = []
+    log_channel = None
+    try:
+        log_channel = await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
+        if log_channel is not None:
+            for txn in processed_txns:
+                await log_channel.send(txn["log_content"])
+    except Exception:
+        logger.exception(
+            "Failed to post audit logs to Discord log channel %s", LOG_CHANNEL_ID
+        )
+        log_warnings.append(
+            "Balances were recorded, but sending audit logs to the Discord log channel failed."
+        )
+
     async def _watch_undo_view() -> None:
         await undo_view.wait()
         if not getattr(undo_view, "undo", False):
@@ -424,6 +434,17 @@ async def _post_discord_confirmation_and_schedule_undo(
         if hasattr(cancelled_at, "astimezone"):
             cancelled_at = cancelled_at.astimezone(TIMEZONE)
         undo_user = getattr(undo_view, "undo_user", None) or submitted_by
+
+        undo_log_channel = log_channel
+        if undo_log_channel is None:
+            try:
+                undo_log_channel = await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
+            except Exception:
+                logger.exception(
+                    "Failed to resolve Discord log channel %s during undo",
+                    LOG_CHANNEL_ID,
+                )
+                undo_log_channel = None
 
         reversed_txns = list(reversed(processed_txns))
         # Reverse in-memory balances contiguously before yielding to I/O.
@@ -441,8 +462,14 @@ async def _post_discord_confirmation_and_schedule_undo(
                     ops.update_log, txn["log_ref"], cancelled=True
                 )
             undo_log = f"{undo_user}: __UNDO__ **[**{txn['log_content']}**]**"
-            if log_channel is not None:
-                await log_channel.send(undo_log)
+            if undo_log_channel is not None:
+                try:
+                    await undo_log_channel.send(undo_log)
+                except Exception:
+                    logger.exception(
+                        "Failed to post undo log to Discord log channel %s",
+                        LOG_CHANNEL_ID,
+                    )
             await asyncio.to_thread(
                 ops.write_log,
                 "manage",
@@ -462,6 +489,7 @@ async def _post_discord_confirmation_and_schedule_undo(
             await undo_view.message.reply(B(reply_text))
 
     track_background_task(_watch_undo_view())
+    return log_warnings
 
 
 async def submit_session(
@@ -593,13 +621,14 @@ async def submit_session(
                 warnings.append("Failed to write one or more Firestore payment logs.")
 
         try:
-            await _post_discord_confirmation_and_schedule_undo(
+            discord_warnings = await _post_discord_confirmation_and_schedule_undo(
                 bot=bot,
                 session_doc=session_doc,
                 processed_txns=processed_txns,
                 submitted_by=submitted_by,
                 ops=ops,
             )
+            warnings.extend(discord_warnings)
         except Exception:
             logger.exception(
                 "Failed to post Discord confirmation for session %s after balances were updated",

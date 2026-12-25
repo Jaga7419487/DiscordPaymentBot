@@ -898,6 +898,133 @@ def test_session_cleanup_loop_continues_after_error():
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("failure_mode", ["fetch_error", "send_error"])
+def test_submit_log_channel_failure_still_posts_confirmation_and_undo_works(failure_mode):
+    async def _run():
+        FakeUndoView.instances.clear()
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        _seed_session(store, "sess-log-fail", status="READY")
+
+        orig_msg = FakeDiscordMessage(msg_id=888)
+        payment_ch = FakeDiscordChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg)
+        channels = {PAYMENT_CHANNEL_ID: payment_ch}
+        if failure_mode == "send_error":
+            channels[LOG_CHANNEL_ID] = FakeDiscordChannel(
+                LOG_CHANNEL_ID, send_error=RuntimeError("Missing Permissions")
+            )
+        bot = FakeDiscordBot(channels)
+        ops, calls = _make_payment_ops()
+
+        result = await submit_session(
+            {
+                "sessionId": "sess-log-fail",
+                "payer": "jaga",
+                "title": "Noodles",
+                "currency": "HKD",
+                "serviceCharge": False,
+                "items": [{"name": "Wonton", "price": 50.0, "owners": ["larry"]}],
+            },
+            bot,
+            store,
+            bus,
+            payment_ops=ops,
+        )
+
+        assert result["status"] == "SUBMITTED"
+        assert "log channel" in result.get("warning", "").lower()
+
+        # Payment channel confirmation + UndoView were still posted
+        assert len(orig_msg.replies) == 1
+        assert len(FakeUndoView.instances) == 1
+        undo_view = FakeUndoView.instances[0]
+        assert orig_msg.replies[0]["view"] is undo_view
+
+        # Undo callback still reverses balances, updates logs, and replies despite log channel failure
+        undo_view.trigger_undo(user_name="jaga")
+        await asyncio.sleep(0.05)
+
+        assert [(c[0], c[1], c[2]) for c in calls["payment_handling"]] == [
+            ("larry", "jaga", 50.0),
+            ("jaga", "larry", 50.0),
+        ]
+        assert calls["update_log"] == [("log-ref-1", {"cancelled": True})]
+        manage_logs = [e for e in calls["write_log"] if e["log_type"] == "manage"]
+        assert len(manage_logs) == 1
+        assert len(undo_view.message.replies) == 1
+        assert undo_view.message.replies[0]["content"] == "**Undo has been executed!**"
+
+    asyncio.run(_run())
+
+
+def test_sse_events_survives_transient_poll_error_and_receives_publish(monkeypatch):
+    monkeypatch.setattr(backend, "SSE_POLL_INTERVAL_SECONDS", 0.02)
+
+    async def _run():
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        _seed_session(store, "sess-poll-err", status="PROCESSING")
+
+        original_get_session = store.get_session
+        poll_error_hit = asyncio.Event()
+        get_calls = 0
+
+        def flaky_get_session(session_id: str) -> dict:
+            nonlocal get_calls
+            get_calls += 1
+            if get_calls == 2:
+                poll_error_hit.set()
+                raise RuntimeError("transient firestore 503")
+            return original_get_session(session_id)
+
+        store.get_session = flaky_get_session
+        backend.configure_app(
+            backend.app,
+            bot=None,
+            store=store,
+            event_bus=bus,
+            payment_ops=_make_payment_ops()[0],
+        )
+
+        async def _publish_after_poll_error():
+            await asyncio.wait_for(poll_error_hit.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            ready_doc = store.mark_ready(
+                "sess-poll-err",
+                payload={
+                    "title": "Cafe",
+                    "currency": "HKD",
+                    "serviceChargeDetected": False,
+                    "items": [{"id": "item_1", "name": "Latte", "price": 42.0}],
+                },
+                llm_meta={
+                    "provider": "gemini",
+                    "model": "gemini-3.5-flash-lite",
+                    "reasoningEffort": None,
+                    "latencyMs": 500,
+                },
+            )
+            bus.publish("sess-poll-err", ready_doc)
+
+        publisher = asyncio.create_task(_publish_after_poll_error())
+        transport = httpx.ASGITransport(app=backend.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await asyncio.wait_for(
+                client.get("/api/sessions/sess-poll-err/events"),
+                timeout=3.0,
+            )
+        await publisher
+
+        assert poll_error_hit.is_set()
+        assert response.status_code == 200
+        received = _parse_sse_events(response.text)
+        assert [evt[1]["status"] for evt in received] == ["PROCESSING", "READY"]
+        assert received[1][1]["payload"]["title"] == "Cafe"
+        assert "sess-poll-err" not in bus._subscribers
+
+    asyncio.run(_run())
+
+
 def test_no_eager_firebase_or_payment_logic_imports():
     assert "firebase_manager" not in sys.modules
     assert "payment.payment_logic" not in sys.modules
