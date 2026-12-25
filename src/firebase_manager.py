@@ -19,6 +19,7 @@ users_ref = db.collection("users")
 logs_ref = db.collection("logs")
 bot_ref = db.collection("bot")
 bookkeeping_ref = db.collection("bookkeeping")
+sessions_ref = db.collection("sessions")
 
 RecordType = Literal["expense", "income"]
 
