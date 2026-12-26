@@ -59,7 +59,11 @@ def init_payment_runtime() -> tuple[PaymentLedger, PaymentPipeline]:
     ledger = PaymentLedger(firebase_mgr)
     ledger.load()
     ledger.start_worker()
-    pipeline = PaymentPipeline(ledger, firebase_mgr)
+    pipeline = PaymentPipeline(
+        ledger,
+        firebase_mgr,
+        task_tracker=track_background_task,
+    )
     set_default_runtime(ledger, pipeline)
     return ledger, pipeline
 

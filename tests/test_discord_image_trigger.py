@@ -634,3 +634,30 @@ def test_create_and_delete_user_only_log_to_discord_on_success(payment_runtime):
         assert "Deleted person: alice" in bot.log_channel.sent[1]
 
     asyncio.run(run())
+
+
+def test_init_payment_runtime_wires_ledger_pipeline_and_task_tracker(monkeypatch):
+    from payment import payment_logic
+
+    fake_fm = SimpleNamespace(
+        fetch_payment_list=lambda: {"jaga": 10.0, "larry": -10.0},
+        write_log=lambda *args, **kwargs: "fake-ref",
+        update_log=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(payment_logic, "get_firebase_manager", lambda: fake_fm)
+
+    ledger = None
+    try:
+        ledger, pipeline = payment_logic.init_payment_runtime()
+        assert payment_logic.get_default_ledger() is ledger
+        assert payment_logic.get_default_pipeline() is pipeline
+        assert ledger.records == {"jaga": 10.0, "larry": -10.0}
+        assert pipeline.ledger is ledger
+        assert pipeline.log_store is fake_fm
+        assert pipeline._task_tracker is payment_logic.track_background_task
+        assert ledger._worker_thread is not None
+        assert ledger._worker_thread.is_alive()
+    finally:
+        if ledger is not None:
+            ledger.stop_worker(timeout=2.0)
+        payment_logic.set_default_runtime(None, None)
