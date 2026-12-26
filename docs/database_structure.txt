@@ -17,6 +17,7 @@ logs (collection)
 │   ├── reason (payment): <string>
 │   ├── cancelled (payment): <boolean>
 │   ├── sessionId (payment, optional): <uuid string>
+│   ├── source_message_id (payment, optional): <integer>
 
 bots (collection)
 ├── id (document)

@@ -1,68 +1,63 @@
+import ast
 import asyncio
-import importlib
+import os
+import subprocess
 import sys
-import types
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from constants import LOG_CHANNEL_ID, PAYMENT_CHANNEL_ID, USER_MAPPING
+from payment.ledger import PaymentLedger
+from payment.pipeline import PaymentPipeline
 
 
-_ISOLATED_MODULES = (
-    "firebase_manager",
-    "payment",
-    "payment.payment_logic",
-    "payment.payment_ui",
-    "bookkeeping",
-    "encryption",
-    "ping_worker",
-    "main",
-)
+class FakeLogStore:
+    def __init__(self):
+        self.writes: list[dict] = []
+        self.updates: list[tuple] = []
 
+    def write_log(self, log_type, channel, entered_by, cmd, timestamp, **kwargs):
+        ref = f"fake-log-ref-{len(self.writes) + 1}"
+        self.writes.append(
+            {
+                "ref": ref,
+                "log_type": log_type,
+                "channel": channel,
+                "entered_by": entered_by,
+                "cmd": cmd,
+                "timestamp": timestamp,
+                "kwargs": dict(kwargs),
+            }
+        )
+        return ref
 
-def _make_fake_firebase_manager() -> types.ModuleType:
-    mod = types.ModuleType("firebase_manager")
-    mod.fetch_payment_list = lambda: {"jaga": 0.0, "larry": 0.0, "741": 0.0}
-    mod.create_user = lambda *args, **kwargs: None
-    mod.delete_user = lambda *args, **kwargs: None
-    mod.update_user_balance = lambda *args, **kwargs: None
-    mod.write_log = lambda *args, **kwargs: "fake-log-ref"
-    mod.update_log = lambda *args, **kwargs: None
-    mod.write_bot_log = lambda *args, **kwargs: None
-    mod.get_payment_logs = lambda *args, **kwargs: []
-    mod.get_logs = lambda *args, **kwargs: []
-    mod.add_bookkeeping_record = lambda *args, **kwargs: None
-    mod.sessions_ref = SimpleNamespace()
-    return mod
+    def update_log(self, doc_ref, **kwargs):
+        self.updates.append((doc_ref, dict(kwargs)))
 
 
 @pytest.fixture
-def isolated_bot_modules():
-    """Import payment_logic and main with a stubbed firebase_manager and clean teardown."""
-    saved = {name: sys.modules.get(name) for name in _ISOLATED_MODULES}
-    for name in _ISOLATED_MODULES:
-        sys.modules.pop(name, None)
+def payment_runtime():
+    """Import payment_logic and main directly and wire an isolated in-memory runtime."""
+    import main as main_mod
+    from payment import payment_logic
 
-    sys.modules["firebase_manager"] = _make_fake_firebase_manager()
-
-    payment_logic = None
+    ledger = PaymentLedger(initial_records={"jaga": 0.0, "larry": 0.0, "741": 0.0})
+    log_store = FakeLogStore()
+    pipeline = PaymentPipeline(ledger, log_store)
+    payment_logic.set_default_runtime(ledger, pipeline)
     try:
-        payment_logic = importlib.import_module("payment.payment_logic")
-        main_mod = importlib.import_module("main")
-        yield SimpleNamespace(payment_logic=payment_logic, main=main_mod)
+        yield SimpleNamespace(
+            payment_logic=payment_logic,
+            main=main_mod,
+            ledger=ledger,
+            pipeline=pipeline,
+            log_store=log_store,
+        )
     finally:
-        if payment_logic is not None:
-            payment_logic.terminate_worker()
-            payment_logic.payment_thread.join(timeout=2.0)
-
-        for name in _ISOLATED_MODULES:
-            original = saved[name]
-            if original is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = original
+        payment_logic.set_default_runtime(None, None)
 
 
 class FakeReplyMessage:
@@ -138,8 +133,8 @@ class FakeBot:
         return None
 
 
-def test_find_first_image_attachment(isolated_bot_modules):
-    pl = isolated_bot_modules.payment_logic
+def test_find_first_image_attachment(payment_runtime):
+    pl = payment_runtime.payment_logic
 
     assert pl.IMAGE_EXTENSIONS == frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 
@@ -166,9 +161,9 @@ def test_find_first_image_attachment(isolated_bot_modules):
 
 
 def test_bare_pm_with_image_creates_session_replies_and_schedules_task(
-    isolated_bot_modules, monkeypatch
+    payment_runtime, monkeypatch
 ):
-    pl = isolated_bot_modules.payment_logic
+    pl = payment_runtime.payment_logic
     fake_store = SimpleNamespace(name="fake-store")
     fake_bus = SimpleNamespace(name="fake-bus")
 
@@ -250,9 +245,9 @@ def test_bare_pm_with_image_creates_session_replies_and_schedules_task(
 
 
 def test_pm_with_unmapped_or_non_member_author_sets_default_payer_none(
-    isolated_bot_modules, monkeypatch
+    payment_runtime, monkeypatch
 ):
-    pl = isolated_bot_modules.payment_logic
+    pl = payment_runtime.payment_logic
     fake_store = SimpleNamespace()
     fake_bus = SimpleNamespace()
     created_calls: list[dict] = []
@@ -281,7 +276,7 @@ def test_pm_with_unmapped_or_non_member_author_sets_default_payer_none(
         filename="receipt.png",
         url="https://cdn.discordapp.com/attachments/1/2/receipt.png",
     )
-    # "tom" is in USER_MAPPING but NOT in user_list (["jaga", "larry", "741"])
+    # "tom" is in USER_MAPPING but NOT in ledger users (["jaga", "larry", "741"])
     ctx = FakeContext(
         content="!pm",
         attachments=[att],
@@ -295,9 +290,9 @@ def test_pm_with_unmapped_or_non_member_author_sets_default_payer_none(
 
 
 def test_pm_with_title_hint_and_image_passes_title_hint(
-    isolated_bot_modules, monkeypatch
+    payment_runtime, monkeypatch
 ):
-    pl = isolated_bot_modules.payment_logic
+    pl = payment_runtime.payment_logic
     fake_store = SimpleNamespace()
     fake_bus = SimpleNamespace()
     created_calls: list[dict] = []
@@ -336,9 +331,9 @@ def test_pm_with_title_hint_and_image_passes_title_hint(
 
 
 def test_pm_with_image_when_app_public_url_empty_replies_error_and_creates_no_session(
-    isolated_bot_modules, monkeypatch
+    payment_runtime, monkeypatch
 ):
-    pl = isolated_bot_modules.payment_logic
+    pl = payment_runtime.payment_logic
     created_calls: list[dict] = []
     tracked_calls: list[object] = []
 
@@ -372,9 +367,9 @@ def test_pm_with_image_when_app_public_url_empty_replies_error_and_creates_no_se
 
 
 def test_full_inline_pm_with_image_continues_normal_text_path(
-    isolated_bot_modules, monkeypatch
+    payment_runtime, monkeypatch
 ):
-    pl = isolated_bot_modules.payment_logic
+    pl = payment_runtime.payment_logic
     image_flow_calls: list[tuple] = []
 
     async def fake_start_receipt_image_flow(message, attachment, title_hint):
@@ -394,7 +389,7 @@ def test_full_inline_pm_with_image_continues_normal_text_path(
             return None
 
     monkeypatch.setattr(pl, "start_receipt_image_flow", fake_start_receipt_image_flow)
-    monkeypatch.setattr(pl, "UndoView", ImmediateUndoView)
+    monkeypatch.setattr(payment_runtime.pipeline, "undo_view_cls", ImmediateUndoView)
 
     att = SimpleNamespace(
         content_type="image/png",
@@ -407,16 +402,18 @@ def test_full_inline_pm_with_image_continues_normal_text_path(
     asyncio.run(pl.payment_system(bot, ctx))
 
     assert image_flow_calls == []
-    assert pl.payment_records["larry"] == -50.0
-    assert pl.payment_records["jaga"] == 50.0
+    assert payment_runtime.ledger.records["larry"] == -50.0
+    assert payment_runtime.ledger.records["jaga"] == 50.0
     assert len(bot.log_channel.sent) == 1
     assert "larry owe jaga $50.0 (dinner)" in bot.log_channel.sent[0]
+    assert len(payment_runtime.log_store.writes) == 1
+    assert payment_runtime.log_store.writes[0]["kwargs"]["source_message_id"] == 999888777
 
 
 def test_start_background_tasks_idempotent_on_reconnect(
-    isolated_bot_modules, monkeypatch
+    payment_runtime, monkeypatch
 ):
-    main_mod = isolated_bot_modules.main
+    main_mod = payment_runtime.main
     fake_store = SimpleNamespace(name="store-instance")
 
     ping_calls = 0
@@ -479,8 +476,59 @@ def test_start_background_tasks_idempotent_on_reconnect(
     assert cleanup_calls == [fake_store]
 
 
-def test_exchange_currency_passes_timeout_to_requests_get(isolated_bot_modules, monkeypatch):
-    pl = isolated_bot_modules.payment_logic
+def test_start_background_tasks_forwards_ledger_and_pipeline_to_fastapi(
+    payment_runtime, monkeypatch
+):
+    main_mod = payment_runtime.main
+    fake_store = SimpleNamespace(name="store-instance")
+    fastapi_calls: list[dict] = []
+
+    async def fake_ping_bot():
+        return None
+
+    async def fake_start_fastapi(bot=None, *, ledger=None, payment_pipeline=None):
+        fastapi_calls.append(
+            {"bot": bot, "ledger": ledger, "payment_pipeline": payment_pipeline}
+        )
+
+    async def fake_session_cleanup_loop(store):
+        return None
+
+    monkeypatch.setattr(main_mod, "ping_bot", fake_ping_bot)
+    monkeypatch.setattr(main_mod, "start_fastapi", fake_start_fastapi)
+    monkeypatch.setattr(main_mod, "session_cleanup_loop", fake_session_cleanup_loop)
+    monkeypatch.setattr(main_mod, "get_default_store", lambda: fake_store)
+
+    bot = FakeBot()
+    coros: list = []
+    bot.loop = SimpleNamespace(create_task=lambda coro: coros.append(coro) or coro)
+
+    async def run():
+        await main_mod.start_background_tasks(
+            bot,
+            ledger=payment_runtime.ledger,
+            payment_pipeline=payment_runtime.pipeline,
+        )
+        for coro in coros:
+            await coro
+
+    asyncio.run(run())
+
+    assert fastapi_calls == [
+        {
+            "bot": bot,
+            "ledger": payment_runtime.ledger,
+            "payment_pipeline": payment_runtime.pipeline,
+        }
+    ]
+
+
+def test_exchange_currency_passes_timeout_to_requests_get(
+    payment_runtime, monkeypatch
+):
+    import payment.currency as currency_mod
+
+    pl = payment_runtime.payment_logic
     captured = {}
 
     class FakeResp:
@@ -493,8 +541,123 @@ def test_exchange_currency_passes_timeout_to_requests_get(isolated_bot_modules, 
         captured["timeout"] = timeout
         return FakeResp()
 
-    monkeypatch.setattr(pl.requests, "get", fake_get)
+    monkeypatch.setattr(currency_mod.requests, "get", fake_get)
     converted, rate = pl.exchange_currency("JPY", 100.0)
     assert captured["timeout"] == 15
     assert rate == 0.05
     assert converted == pytest.approx(5.0)
+
+
+def test_default_runtime_getters_raise_when_unset():
+    from payment import payment_logic
+
+    payment_logic.set_default_runtime(None, None)
+    with pytest.raises(RuntimeError):
+        payment_logic.get_default_ledger()
+    with pytest.raises(RuntimeError):
+        payment_logic.get_default_pipeline()
+
+
+def test_payment_logic_does_not_import_amt_parser_or_is_valid_amount():
+    logic_path = (
+        Path(__file__).resolve().parent.parent / "src" / "payment" / "payment_logic.py"
+    )
+    tree = ast.parse(logic_path.read_text(encoding="utf-8"))
+    imported_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported_names.add(alias.name)
+    assert "amt_parser" not in imported_names
+    assert "is_valid_amount" not in imported_names
+
+
+def test_importing_payment_logic_and_main_spawns_no_threads_or_firebase_key(tmp_path):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    script = (
+        "import threading, firebase_admin\n"
+        "before = threading.active_count()\n"
+        "import payment.payment_logic, main\n"
+        "after = threading.active_count()\n"
+        "assert after == before, f'Expected {before} threads, got {after}'\n"
+        "assert not firebase_admin._apps, 'firebase_admin initialized at import time'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not (tmp_path / "discord-payment-bot-firebase-adminsdk.json").exists()
+
+
+def test_create_and_delete_user_only_log_to_discord_on_success(payment_runtime):
+    pl = payment_runtime.payment_logic
+    bot = FakeBot()
+
+    async def run():
+        # Duplicate user fails -> no Discord log
+        dup_resp = await pl.create_user(bot, FakeContext(content="!create jaga"))
+        assert "already exists" in dup_resp.lower()
+        assert bot.log_channel.sent == []
+
+        # New user succeeds -> sends Discord log
+        ok_resp = await pl.create_user(bot, FakeContext(content="!create alice"))
+        assert "alice created" in ok_resp.lower()
+        assert len(bot.log_channel.sent) == 1
+        assert "Created new person: alice" in bot.log_channel.sent[0]
+
+        # Delete missing user fails -> no extra Discord log
+        miss_resp = await pl.delete_user(bot, FakeContext(content="!delete nobody"))
+        assert "does not exist" in miss_resp.lower()
+        assert len(bot.log_channel.sent) == 1
+
+        # Delete user with debt fails -> no extra Discord log
+        payment_runtime.ledger.apply_transfer(
+            "alice", "jaga", 10.0, datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc)
+        )
+        debt_resp = await pl.delete_user(bot, FakeContext(content="!delete alice"))
+        assert "has debts" in debt_resp.lower()
+        assert len(bot.log_channel.sent) == 1
+
+        # Clear debt and delete -> sends Discord log
+        payment_runtime.ledger.apply_transfer(
+            "jaga", "alice", 10.0, datetime(2026, 12, 26, 2, 1, 0, tzinfo=timezone.utc)
+        )
+        del_resp = await pl.delete_user(bot, FakeContext(content="!delete alice"))
+        assert "alice deleted" in del_resp.lower()
+        assert len(bot.log_channel.sent) == 2
+        assert "Deleted person: alice" in bot.log_channel.sent[1]
+
+    asyncio.run(run())
+
+
+def test_init_payment_runtime_wires_ledger_pipeline_and_task_tracker(monkeypatch):
+    from payment import payment_logic
+
+    fake_fm = SimpleNamespace(
+        fetch_payment_list=lambda: {"jaga": 10.0, "larry": -10.0},
+        write_log=lambda *args, **kwargs: "fake-ref",
+        update_log=lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(payment_logic, "get_firebase_manager", lambda: fake_fm)
+
+    ledger = None
+    try:
+        ledger, pipeline = payment_logic.init_payment_runtime()
+        assert payment_logic.get_default_ledger() is ledger
+        assert payment_logic.get_default_pipeline() is pipeline
+        assert ledger.records == {"jaga": 10.0, "larry": -10.0}
+        assert pipeline.ledger is ledger
+        assert pipeline.log_store is fake_fm
+        assert pipeline._task_tracker is payment_logic.track_background_task
+        assert ledger._worker_thread is not None
+        assert ledger._worker_thread.is_alive()
+    finally:
+        if ledger is not None:
+            ledger.stop_worker(timeout=2.0)
+        payment_logic.set_default_runtime(None, None)

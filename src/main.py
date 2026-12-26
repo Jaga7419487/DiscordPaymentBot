@@ -21,6 +21,7 @@ from firebase_manager import write_bot_log, write_log
 from payment.payment_logic import (
     create_user,
     delete_user,
+    init_payment_runtime,
     payment_system,
     refetch_payment_record,
     show_logs,
@@ -44,15 +45,22 @@ class BotState:
         return self.active
 
 
-async def start_background_tasks(bot) -> None:
+async def start_background_tasks(
+    bot, *, ledger=None, payment_pipeline=None
+) -> None:
     """Let the bot to handle background tasks once per bot instance."""
     if getattr(bot, "_background_tasks_started", False):
         return
     store = get_default_store()
     bot._background_tasks_started = True
+    fastapi_coro = (
+        start_fastapi(bot)
+        if ledger is None and payment_pipeline is None
+        else start_fastapi(bot, ledger=ledger, payment_pipeline=payment_pipeline)
+    )
     bot._background_tasks = [
         bot.loop.create_task(ping_bot()),
-        bot.loop.create_task(start_fastapi(bot)),
+        bot.loop.create_task(fastapi_coro),
         bot.loop.create_task(session_cleanup_loop(store)),
     ]
 
@@ -120,7 +128,7 @@ def start_bot():
         logger.info(f"Bot started as {bot.user} (Call !switch to start/stop)")
         await bot.change_presence(activity=discord.Game(name=BOT_STATUS))
         write_bot_log()
-        await start_background_tasks(bot)
+        await start_background_tasks(bot, ledger=ledger, payment_pipeline=pipeline)
 
     @bot.command(hidden=True)
     @command_wrapper(bot_active=False, command_type="manage")
@@ -214,32 +222,11 @@ def start_bot():
     async def log(message: commands.Context):
         await message.send(add_bookkeeping_record(message))
 
-    @bot.command(hidden=True)
-    @command_wrapper(command_type="others")
-    async def image(ctx: commands.Context):
-        # POC for image reasons - to be implemented after refactoring payment module
-        channel = await bot.fetch_channel(878318098896281650)
-        msg = await channel.fetch_message(1455212140129685574)
-
-        logger.debug(f"Message attachments: {msg.attachments}")
-
-        if msg_attachments := next(iter(msg.attachments), None):
-            shared_url = "https://picsum.photos/500"  # share url for all embeds -> parallel images shown in a single embed
-            
-            main_embed = discord.Embed(
-                title="Payment record successfully updated!",
-                description="`ppl1: ppl1 owe ppl2 $741 (POC)`\n-# Updated records:\n-# ppl1 needs to pay...",
-                url=shared_url
-            )
-            main_embed.set_image(url=msg_attachments.url)
-            
-            # mimic sending more attachments
-            image_embed = discord.Embed(url=shared_url)
-            image_embed.set_image(url=msg_attachments.url)
-            
-            await ctx.send(embeds=[main_embed, image_embed])
-
-    bot.run(BOT_KEY)
+    ledger, pipeline = init_payment_runtime()
+    try:
+        bot.run(BOT_KEY)
+    finally:
+        ledger.stop_worker()
 
 
 if __name__ == "__main__":
