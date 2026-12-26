@@ -197,3 +197,106 @@ def test_stop_worker_respects_timeout_and_preserves_live_worker():
     assert not worker.is_alive()
     assert ledger._worker_thread is None
     assert len(repo.events) == 2
+
+
+def test_ledger_member_helpers_and_replace_records():
+    import pytest
+
+    ledger = PaymentLedger(initial_records={"jaga": 0.0, "larry": 0.0})
+    assert ledger.all_balances_zero() is True
+    assert ledger.has_member("jaga") is True
+    assert ledger.has_member("ghost") is False
+    assert ledger.member_balance("jaga") == 0.0
+
+    with pytest.raises(KeyError):
+        ledger.member_balance("ghost")
+
+    source = {"jaga": 25.0, "larry": -25.0}
+    ledger.replace_records(source)
+    source["jaga"] = 999.0  # mutating input must not mutate ledger
+    assert ledger.records == {"jaga": 25.0, "larry": -25.0}
+    assert ledger.all_balances_zero() is False
+    assert ledger.member_balance("jaga") == 25.0
+    assert ledger.member_balance("larry") == -25.0
+
+    ledger.replace_records({"jaga": 0.0, "larry": 0.0})
+    assert ledger.all_balances_zero() is True
+
+
+def test_ledger_format_records_server_and_group_headers_with_user_map():
+    main_ledger = PaymentLedger(
+        initial_records={"jaga": 15.0, "larry": -15.0},
+        guild_id="g1",
+        ledger_id="main",
+        name="server",
+        is_main=True,
+        base_currency="HKD",
+    )
+    main_summary = main_ledger.format_records(
+        author_id=1001,
+        user_discord_map={"jaga": "1001", "larry": "1002"},
+    )
+    assert main_summary.startswith("### Server (HKD)\n")
+    assert "> ### **jaga** should receive $*15.0*" in main_summary
+    assert "**larry** needs to pay $*15.0*" in main_summary
+
+    group_ledger = PaymentLedger(
+        initial_records={"jaga": 500.0, "alice": -500.0},
+        guild_id="g1",
+        ledger_id="japan",
+        name="japan",
+        is_main=False,
+        base_currency="JPY",
+        payment_channel_id=111,
+        log_channel_id=222,
+    )
+    assert group_ledger.payment_channel_id == 111
+    assert group_ledger.log_channel_id == 222
+    group_summary = group_ledger.format_records(
+        author_id=2002,
+        user_discord_map={"jaga": "1001", "alice": "2002"},
+    )
+    assert group_summary.startswith("### Group: japan (JPY)\n")
+    assert "**jaga** should receive $*500.0*" in group_summary
+    assert "> ### **alice** needs to pay $*500.0*" in group_summary
+
+
+def test_ledger_load_with_guild_id_uses_get_guild_ledger():
+    class GuildLedgerRepo:
+        def __init__(self, doc):
+            self.doc = doc
+            self.calls = []
+
+        def get_guild_ledger(self, guild_id, ledger_id):
+            self.calls.append((guild_id, ledger_id))
+            return self.doc
+
+        def fetch_payment_list(self):
+            raise AssertionError("fetch_payment_list must not be called when guild_id is set")
+
+    repo = GuildLedgerRepo({"balances": {"jaga": 40.0, "alice": -40.0}})
+    ledger = PaymentLedger(
+        repo=repo,
+        guild_id="12345",
+        ledger_id="japan",
+        name="japan",
+        is_main=False,
+        base_currency="JPY",
+    )
+    loaded = ledger.load()
+    assert loaded == {"jaga": 40.0, "alice": -40.0}
+    assert ledger.records == {"jaga": 40.0, "alice": -40.0}
+    assert repo.calls == [("12345", "japan")]
+
+    # Missing ledger document loads cleanly as empty dict
+    missing_repo = GuildLedgerRepo(None)
+    missing_ledger = PaymentLedger(
+        repo=missing_repo,
+        guild_id="12345",
+        ledger_id="deleted",
+        name="deleted",
+        is_main=False,
+    )
+    assert missing_ledger.refetch() == {}
+    assert missing_repo.calls == [("12345", "deleted")]
+

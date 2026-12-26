@@ -7,25 +7,44 @@ from datetime import datetime
 from typing import Any
 
 from config_logger import get_logger
-from constants import ROUND_OFF_DP
+from constants import ROUND_OFF_DP, UNIFIED_CURRENCY
 from payment.formatting import format_balance_summary
+from payment.sync_worker import SyncWorker
 from utils import B
 
 logger = get_logger(__name__)
 
 
 class PaymentLedger:
-    """Stateful balance ledger owning user records, transfer math, and Firestore sync worker."""
+    """Stateful balance ledger owning user records, transfer math, and Firestore sync."""
 
     def __init__(
         self,
         repo: Any = None,
         *,
         initial_records: Mapping[str, float] | None = None,
+        guild_id: str | None = None,
+        ledger_id: str = "main",
+        name: str = "server",
+        is_main: bool = True,
+        base_currency: str = UNIFIED_CURRENCY,
+        payment_channel_id: int | None = None,
+        log_channel_id: int | None = None,
+        sync_worker: SyncWorker | None = None,
     ) -> None:
         self._repo = repo
+        self.guild_id: str | None = str(guild_id) if guild_id is not None else None
+        self.ledger_id: str = ledger_id
+        self.name: str = name
+        self.is_main: bool = is_main
+        self.base_currency: str = base_currency
+        self.payment_channel_id: int | None = payment_channel_id
+        self.log_channel_id: int | None = log_channel_id
+        self._sync_worker: SyncWorker | None = sync_worker
         self._payment_records: dict[str, float] = (
-            dict(initial_records) if initial_records is not None else {}
+            {user: float(bal) for user, bal in initial_records.items()}
+            if initial_records is not None
+            else {}
         )
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._worker_thread: threading.Thread | None = None
@@ -49,9 +68,37 @@ class PaymentLedger:
         """Return the current list of known usernames dynamically."""
         return list(self._payment_records.keys())
 
+    def all_balances_zero(self) -> bool:
+        """Return True iff every member balance in this ledger is strictly 0.0."""
+        return all(balance == 0.0 for balance in self._payment_records.values())
+
+    def has_member(self, name: str) -> bool:
+        """Return True if ``name`` is a member of this ledger."""
+        return name in self._payment_records
+
+    def member_balance(self, name: str) -> float:
+        """Return the current balance for ``name``."""
+        return self._payment_records[name]
+
+    def replace_records(self, records: Mapping[str, float]) -> None:
+        """Replace in-memory balances with a shallow float copy of ``records``."""
+        self._payment_records = {user: float(bal) for user, bal in records.items()}
+
     def load(self) -> dict[str, float]:
         """Load balances from the backing repository into memory."""
-        self._payment_records = dict(self._get_repo().fetch_payment_list())
+        repo = self._get_repo()
+        if self.guild_id is not None:
+            doc = repo.get_guild_ledger(self.guild_id, self.ledger_id)
+            balances = (
+                doc.get("balances", {}) if isinstance(doc, Mapping) else {}
+            )
+            self._payment_records = {
+                user: float(bal) for user, bal in balances.items()
+            }
+        else:
+            self._payment_records = {
+                user: float(bal) for user, bal in repo.fetch_payment_list().items()
+            }
         return self.records
 
     def refetch(self) -> dict[str, float]:
@@ -59,7 +106,12 @@ class PaymentLedger:
         return self.load()
 
     def start_worker(self) -> None:
-        """Start the background Firestore sync worker thread (idempotent)."""
+        """Start the standalone background Firestore sync worker thread (idempotent).
+
+        No-op when a shared ``SyncWorker`` is attached.
+        """
+        if self._sync_worker is not None:
+            return
         with self._lifecycle_lock:
             if self._worker_thread is None or not self._worker_thread.is_alive():
                 self._stop_requested = False
@@ -71,7 +123,12 @@ class PaymentLedger:
                 self._worker_thread.start()
 
     def stop_worker(self, timeout: float | None = None) -> None:
-        """Drain queued sync tasks and stop the background worker thread (idempotent)."""
+        """Drain queued sync tasks and stop the standalone worker thread (idempotent).
+
+        No-op when a shared ``SyncWorker`` is attached.
+        """
+        if self._sync_worker is not None:
+            return
         with self._lifecycle_lock:
             worker = self._worker_thread
             if worker is None:
@@ -108,13 +165,44 @@ class PaymentLedger:
             finally:
                 self._queue.task_done()
 
-    def format_records(self, author_id: int | None = None) -> str:
+    def format_records(
+        self,
+        author_id: int | None = None,
+        *,
+        user_discord_map: Mapping[str, str | None] | None = None,
+    ) -> str:
         """Format current balances for Discord display."""
-        return format_balance_summary(self._payment_records, author_id=author_id)
+        title = (
+            f"Server ({self.base_currency})"
+            if self.is_main
+            else f"Group: {self.name} ({self.base_currency})"
+        )
+        return format_balance_summary(
+            self._payment_records,
+            author_id=author_id,
+            user_discord_map=user_discord_map,
+            title=title,
+            base_currency=self.base_currency,
+        )
 
     def _synchronize_payment_records(
         self, users: list[str], timestamp: datetime
     ) -> None:
+        if self._sync_worker is not None:
+            unique_users = list(dict.fromkeys(users))
+            self._sync_worker.enqueue(
+                {
+                    "type": "update_balances",
+                    "guild_id": self.guild_id,
+                    "ledger_id": self.ledger_id,
+                    "balances": {
+                        user: self._payment_records[user] for user in unique_users
+                    },
+                    "timestamp": timestamp,
+                }
+            )
+            return
+
         for user in users:
             self._queue.put(
                 {
@@ -199,13 +287,15 @@ class PaymentLedger:
             return False, f"**Failed to create {name}!**\nPerson already exists."
 
         self._payment_records[name] = 0.0
-        self._queue.put(
-            {
-                "type": "create",
-                "user": name,
-                "timestamp": timestamp,
-            }
-        )
+        task = {
+            "type": "create",
+            "user": name,
+            "timestamp": timestamp,
+        }
+        if self._sync_worker is not None:
+            self._sync_worker.enqueue(task)
+        else:
+            self._queue.put(task)
         return True, f"### Person {name} created!\n{self.format_records()}"
 
     def delete_user(self, name: str) -> tuple[bool, str]:
@@ -220,10 +310,12 @@ class PaymentLedger:
             )
 
         del self._payment_records[name]
-        self._queue.put(
-            {
-                "type": "delete",
-                "user": name,
-            }
-        )
+        task = {
+            "type": "delete",
+            "user": name,
+        }
+        if self._sync_worker is not None:
+            self._sync_worker.enqueue(task)
+        else:
+            self._queue.put(task)
         return True, f"### Person {name} deleted!\n{self.format_records()}"
