@@ -34,10 +34,12 @@ def find_first_image_attachment(attachments) -> object | None:
 
 def parse_optional_args(
     args: list[str],
+    *,
+    base_currency: str = UNIFIED_CURRENCY,
 ) -> tuple[bool, str, str] | Literal[False]:
     """Parse optional command arguments: currency flag, `sc` surcharge, and reason."""
     service_charge = False
-    currency: str = UNIFIED_CURRENCY
+    currency: str = base_currency.upper()
     reason = ""
 
     for i in range(len(args)):
@@ -56,6 +58,8 @@ def parse_optional_args(
 def parse_payment_cmd(
     tokens: list[str],
     valid_users: Collection[str],
+    *,
+    base_currency: str = UNIFIED_CURRENCY,
 ) -> PaymentDraft | str:
     """Parse lowered payment command tokens into a PaymentDraft or an error message."""
     if len(tokens) < 4:
@@ -94,7 +98,7 @@ def parse_payment_cmd(
         return "Invalid amount: amount cannot be zero!"
 
     # optional args
-    parse_result = parse_optional_args(tokens[4:])
+    parse_result = parse_optional_args(tokens[4:], base_currency=base_currency)
     if not parse_result:
         return "Invalid currency!"
     service_charge, currency, reason = parse_result

@@ -9,14 +9,50 @@ load_dotenv()
 # config
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 
+def _parse_optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
 # bot
 INIT_STATE = os.getenv("INIT_STATE", "false").lower() == "true"
 BOT_KEY = os.getenv("BOT_KEY")
-PAYMENT_CHANNEL_ID = int(os.getenv("PAYMENT_CHANNEL_ID"))
-LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID"))
+PAYMENT_CHANNEL_ID: int | None = _parse_optional_int_env("PAYMENT_CHANNEL_ID")
+LOG_CHANNEL_ID: int | None = _parse_optional_int_env("LOG_CHANNEL_ID")
+BOT_OWNER_ID: int | None = _parse_optional_int_env("BOT_OWNER_ID")
 BOT_STATUS = "->> !info"
 UNIFIED_CURRENCY = "HKD"
 VALID_CHARS_SET = set("0123456789+-*/.(（）)")
+IDENTIFIER_RE: str = r"^[a-z0-9_-]{1,32}$"
+RESERVED_GROUP_NAMES: frozenset[str] = frozenset(
+    {
+        "server",
+        "main",
+        "all",
+        "none",
+        "list",
+        "create",
+        "edit",
+        "info",
+        "leave",
+        "quit",
+        "delete",
+        "add",
+        "remove",
+        "rename",
+        "currency",
+        "channel",
+        "help",
+    }
+)
 SUPPORTED_CURRENCY = {
     "AED": "United Arab Emirates Dirham",
     "AFN": "Afghan Afghani",
@@ -222,7 +258,7 @@ FIREBASE_KEY = {
     "type": "service_account",
     "project_id": os.getenv("PROJECT_ID"),
     "private_key_id": os.getenv("PRIVATE_KEY_ID"),
-    "private_key": os.getenv("PRIVATE_KEY").replace("\\n", "\n"),
+    "private_key": (os.getenv("PRIVATE_KEY") or "").replace("\\n", "\n"),
     "client_email": os.getenv("CLIENT_EMAIL"),
     "client_id": os.getenv("CLIENT_ID"),
     "auth_uri": "https://accounts.google.com/o/oauth2/auth",
@@ -311,38 +347,77 @@ EMOJI_MAPPING = {
     "CROSS": "❌",
 }
 
-# Beware of 2000 character max length limit
-BOT_DESCRIPTION = """
-# Discord Payment Bot
+BOT_INFO_SECTIONS: tuple[tuple[str, str], ...] = (
+    (
+        "General",
+        "\n".join(
+            [
+                "- `!info`: Show this help guide.",
+                "- `!status`: Check whether the bot is configured and active in this server.",
+                "- `!switch`: Toggle the bot on or off for this server (admin).",
+                "- `!list [group]`, `!l [group]`: Show balances (`-g <group>` or positional name).",
+                "- `!history [-g group] [type] [n]`: Show recent logs (`payment`/`manage`/`read`/`others`/`all`, default 10).",
+                "- `!currencies`: List all supported currency codes.",
+            ]
+        ),
+    ),
+    (
+        "Setup & Users",
+        "\n".join(
+            [
+                "- `!setup`, `!config`: Configure payment/log channels, base currency, and quick-add users (admin). Shorthand: `!setup <#pay> [#log] [-CUR]`.",
+                "- `!users`: List registered bot users and linked Discord accounts.",
+                "- `!create <name> [@user]`: Register a bot user (main payment channel).",
+                "- `!link <name> @user` / `!unlink <name>`: Link or unlink a Discord account (main payment channel).",
+                "- `!delete <name>`: Delete a user with `$0` balance across all ledgers (main payment channel).",
+            ]
+        ),
+    ),
+    (
+        "Groups",
+        "\n".join(
+            [
+                "- `!groups`, `!group list`: List custom groups you belong to.",
+                "- `!group create [name] [u1,u2,...] [-CUR]`: Create a custom group via UI or text.",
+                "- `!group info <name>`: Show group settings, members, and balances.",
+                "- `!group edit <name>`: Open the interactive group editor.",
+                "- `!group add|remove <name> <u1,u2,...>`: Add members or remove `$0` members.",
+                "- `!group rename <old> <new>` / `!group currency <name> <CUR>` / `!group channel <name> <payment|log> <#ch|clear>`: Update group settings.",
+                "- `!group leave <name>` / `!group delete <name>`: Leave (`$0` balance) or delete (all `$0`) a group.",
+            ]
+        ),
+    ),
+    (
+        "Payment",
+        "\n".join(
+            [
+                "- `!pm [-g group]`: Open the interactive payment UI (with group switcher).",
+                "- `!pm [-g group] [title]` + image: Parse a receipt with AI and open the web splitter.",
+                "- `!pm [-g group] <payers> <owe|payback|pay|paid> <payee> <amount> [-CUR] [sc] [reason]`: Record a payment directly.",
+            ]
+        ),
+    ),
+    (
+        "Utilities",
+        "\n".join(
+            [
+                "- `!encrypt` (`!enc`) / `!decrypt` (`!dec`): Encrypt or decrypt a message with a key.",
+                "- `!log`: Personal bookkeeping log.",
+                "- `!emoji <text>`: Convert text into regional-indicator emojis.",
+            ]
+        ),
+    ),
+)
 
-## Purpose: Manage and record payments among a group
 
-## Commands
+def build_help_embed_text() -> str:
+    """Build the Discord Embed description (< 4096 chars) for `!info`."""
+    blocks = [f"### {heading}\n{body}" for heading, body in BOT_INFO_SECTIONS]
+    return (
+        "Manage and record payments across servers and custom groups.\n\n"
+        + "\n\n".join(blocks)
+        + "\n\nDeveloped by __Jaga Chau__ 25-12-2023"
+    )
 
-### General
-- `!info`: Show this help text.
-- `!status`: Check whether the bot is currently active.
-- `!switch`: Toggle the bot on or off.
-- `!list`, `!l`: Show the current payment summary for all users.
-- `!history [command_type] [number]`: Show recent logs. `command_type` can be `payment`/`manage`/`read`/`others`/`all`. `number` defaults to 10.
-- `!currencies`: List all supported currency codes.
-### Payment management
-- `!create <name>`: Create a new user in the payment system. Use this in the payment channel.
-- `!delete <name>`: Delete a user with no outstanding balance. Use this in the payment channel.
-- `!pm`: Open the payment UI to enter a record manually.
-- `!pm [title]` + image attachment: Parse a receipt with AI and open a web splitter link (up to 3-word title).
-- `!pm <payees> <owe|payback|pay|paid> <receiver> <amount> [-CUR] [sc] [reason]`: Record a payment directly.
-  - `<payees>`: One or more users separated by commas, with no spaces.
-  - `<owe|payback|pay|paid>`: Choose whether the listed users owe or pay back.
-  - `<receiver>`: The user being repaid.
-  - `<amount>`: Numeric value, up to 3 decimal places.
-  - `[-CUR]`: Optional currency code such as `-HKD`, `-CNY`, or `-GBP`. Default is `HKD`.
-  - `sc`: Add a 10% service charge.
-  - `[reason]`: Optional free-form note.
-  - Example: `!pm pplA,pplB owe pplC 10 -CNY sc example reason`
-### Utilities
-- `!encrypt`: Open the encryption modal to encrypt a message with a key.
-- `!decrypt`: Open the decryption modal to decrypt a message with a key.
 
-Developed by __Jaga Chau__ 25-12-2023
-"""
+BOT_DESCRIPTION = build_help_embed_text()
