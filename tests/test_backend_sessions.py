@@ -2,8 +2,11 @@ import asyncio
 import copy
 import json
 import logging
+import os
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -1420,5 +1423,20 @@ def test_backend_submit_endpoint_forwards_configured_payment_pipeline():
 
 
 def test_no_eager_firebase_or_payment_logic_imports():
-    assert "firebase_manager" not in sys.modules
-    assert "payment.payment_logic" not in sys.modules
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    code = (
+        "import sys\n"
+        "import backend\n"
+        "import session_service\n"
+        "assert 'firebase_manager' not in sys.modules, 'firebase_manager imported eagerly'\n"
+        "assert 'payment.payment_logic' not in sys.modules, 'payment.payment_logic imported eagerly'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

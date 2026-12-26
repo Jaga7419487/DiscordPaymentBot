@@ -133,10 +133,23 @@ def test_firebase_manager_methods_with_injected_fake_db(monkeypatch):
     payment_logs = list(firebase_manager.get_payment_logs(5))
     assert len(payment_logs) == 1
     assert payment_logs[0].to_dict()["command"] == "!pm larry owe jaga 50"
+    assert [c[:2] for c in query_calls] == [
+        ("logs", "where"),
+        ("logs", "order_by"),
+        ("logs", "limit"),
+    ]
+    assert query_calls[-1] == ("logs", "limit", 5)
 
+    query_calls.clear()
     logs = firebase_manager.get_logs(5, command_type="payment")
     assert len(logs) == 1
     assert logs[0]["enteredBy"] == "jaga"
+    assert [c[:2] for c in query_calls] == [
+        ("logs", "where"),
+        ("logs", "order_by"),
+        ("logs", "limit"),
+    ]
+    assert query_calls[-1] == ("logs", "limit", 5)
 
     firebase_manager.write_bot_log()
     assert written_docs[-1][0] == "bot"
@@ -146,12 +159,21 @@ def test_firebase_manager_methods_with_injected_fake_db(monkeypatch):
         "jaga", "expense", "food", "ramen", 88.5, ts
     )
     assert bk_ref.col_name == "bookkeeping"
+    query_calls.clear()
     bk_records = firebase_manager.get_bookkeeping_records(
         10, record_type="expense", category="food"
     )
     assert len(bk_records) == 1
     assert bk_records[0]["name"] == "ramen"
     assert bk_records[0]["amount"] == 88.5
+    assert [c[:2] for c in query_calls] == [
+        ("bookkeeping", "where"),
+        ("bookkeeping", "where"),
+        ("bookkeeping", "limit"),
+    ]
+    assert query_calls[0][2] == ("type", "==", "expense")
+    assert query_calls[1][2] == ("category", "==", "food")
+    assert query_calls[-1] == ("bookkeeping", "limit", 10)
 
     firebase_manager.create_user("tom", ts)
     assert user_docs["tom"]["balance"] == 0

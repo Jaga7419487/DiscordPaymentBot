@@ -1156,3 +1156,205 @@ def test_importing_pipeline_and_sources_has_no_eager_firebase_or_payment_logic_i
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+def test_pipeline_edit_and_non_edit_undo_survive_reply_failure():
+    # 1) Edit undo: reply raises -> update_log, __UNDO__, manage write_log, and on_edit still run
+    ledger = _make_ledger()
+    log_store = FakeLogStore()
+    payment_ch = FakeChannel(PAYMENT_CHANNEL_ID)
+    log_ch = FakeChannel(LOG_CHANNEL_ID)
+    bot = FakeBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+
+    class FailingReplyMessage(FakeMessage):
+        async def reply(self, content: Any = None, *, view: Any = None, embed: Any = None):
+            raise RuntimeError("discord reply failed")
+
+    edit_msg = FailingReplyMessage(msg_id=501)
+    draft = PaymentDraft("larry", True, "jaga", 35.0, False, "HKD", "coffee")
+    prepared = [
+        PreparedPayment(
+            draft=draft,
+            payers="larry",
+            payees="jaga",
+            operation_text="owe",
+            actual_amount=35.0,
+            reason_text=" (coffee)",
+            log_content="jaga: larry owe jaga $35.0 (coffee)",
+        )
+    ]
+    meta = BatchMetadata(
+        author_id=635760265975169044,
+        author_name="jaga",
+        channel_label="payment",
+        command_text="!pm",
+        timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
+        source_message_id=501,
+        allows_edit=True,
+    )
+    edited_drafts: list[PaymentDraft | None] = []
+
+    async def on_edit(prev_draft: PaymentDraft | None) -> None:
+        edited_drafts.append(prev_draft)
+
+    pipeline = PaymentPipeline(
+        ledger,
+        log_store,
+        exchange_fn=lambda cur, amt: (amt, 1.0),
+        undo_view_cls=lambda o, e, c: ScriptedUndoView(
+            o, e, c, action="edit", undo_user="jaga"
+        ),
+    )
+
+    asyncio.run(
+        pipeline.execute_batch(
+            prepared,
+            meta,
+            bot=bot,
+            edit_message=edit_msg,
+            wait_for_undo=True,
+            on_edit=on_edit,
+        )
+    )
+
+    assert ledger.records == {"jaga": 0.0, "larry": 0.0, "741": 0.0}
+    payment_logs = [w for w in log_store.written if w["log_type"] == "payment"]
+    assert len(payment_logs) == 1
+    assert log_store.updated == [(payment_logs[0]["ref"], {"cancelled": True})]
+    assert len(log_ch.sent) == 2
+    assert (
+        log_ch.sent[1]["content"]
+        == "jaga: __UNDO__ **[**jaga: larry owe jaga $35.0 (coffee)**]**"
+    )
+    manage_logs = [w for w in log_store.written if w["log_type"] == "manage"]
+    assert len(manage_logs) == 1
+    assert manage_logs[0]["cmd"] == "undo"
+    assert manage_logs[0]["kwargs"]["cancelledRecord"] == "jaga: larry owe jaga $35.0 (coffee)"
+    assert edited_drafts == [draft]
+
+    # 2) Non-edit undo: reply raises -> undo completes without raising
+    ledger2 = _make_ledger()
+    log_store2 = FakeLogStore()
+    log_ch2 = FakeChannel(LOG_CHANNEL_ID)
+    bot2 = FakeBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch2})
+    edit_msg2 = FailingReplyMessage(msg_id=502)
+    pipeline2 = PaymentPipeline(
+        ledger2,
+        log_store2,
+        exchange_fn=lambda cur, amt: (amt, 1.0),
+        undo_view_cls=lambda o, e, c: ScriptedUndoView(
+            o, e, c, action="undo", undo_user="jaga"
+        ),
+    )
+    asyncio.run(
+        pipeline2.execute_batch(
+            prepared,
+            meta,
+            bot=bot2,
+            edit_message=edit_msg2,
+            wait_for_undo=True,
+        )
+    )
+    assert ledger2.records == {"jaga": 0.0, "larry": 0.0, "741": 0.0}
+    assert len(log_store2.updated) == 1
+    assert len(log_ch2.sent) == 2
+
+
+def test_pipeline_on_applied_latches_on_mid_batch_failure_only():
+    meta = BatchMetadata(
+        author_id=635760265975169044,
+        author_name="jaga",
+        channel_label="payment",
+        command_text="!pm batch",
+        timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
+        source_message_id=600,
+    )
+    prepared = [
+        PreparedPayment(
+            draft=None,
+            payers="larry",
+            payees="jaga",
+            operation_text="owe",
+            actual_amount=30.0,
+            reason_text="",
+            log_content="jaga: larry owe jaga $30.0",
+        ),
+        PreparedPayment(
+            draft=None,
+            payers="741",
+            payees="jaga",
+            operation_text="owe",
+            actual_amount=20.0,
+            reason_text="",
+            log_content="jaga: 741 owe jaga $20.0",
+        ),
+    ]
+    bot = FakeBot({PAYMENT_CHANNEL_ID: FakeChannel(PAYMENT_CHANNEL_ID)})
+
+    # (a) Item 0 raises -> on_applied is NOT called
+    ledger_fail_first = _make_ledger()
+
+    def raise_on_first(ppl_to_pay, ppl_get_paid, amount, ts):
+        raise RuntimeError("item 0 failed")
+
+    ledger_fail_first.apply_transfer = raise_on_first  # type: ignore[method-assign]
+    pipeline_first = PaymentPipeline(
+        ledger_fail_first,
+        FakeLogStore(),
+        undo_view_cls=lambda o, e, c: ScriptedUndoView(o, e, c, action="none"),
+    )
+    called_first = 0
+
+    def latch_first() -> None:
+        nonlocal called_first
+        called_first += 1
+
+    with pytest.raises(RuntimeError, match="item 0 failed"):
+        asyncio.run(
+            pipeline_first.execute_batch(
+                prepared,
+                meta,
+                bot=bot,
+                edit_message=FakeMessage(msg_id=601),
+                on_applied=latch_first,
+            )
+        )
+    assert called_first == 0
+    assert ledger_fail_first.records == {"jaga": 0.0, "larry": 0.0, "741": 0.0}
+
+    # (b) Item 0 succeeds and item 1 raises -> on_applied IS called before exception propagates
+    ledger_fail_second = _make_ledger()
+    orig_apply = ledger_fail_second.apply_transfer
+    call_count = 0
+
+    def raise_on_second(ppl_to_pay, ppl_get_paid, amount, ts):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("item 1 failed")
+        return orig_apply(ppl_to_pay, ppl_get_paid, amount, ts)
+
+    ledger_fail_second.apply_transfer = raise_on_second  # type: ignore[method-assign]
+    pipeline_second = PaymentPipeline(
+        ledger_fail_second,
+        FakeLogStore(),
+        undo_view_cls=lambda o, e, c: ScriptedUndoView(o, e, c, action="none"),
+    )
+    called_second = 0
+
+    def latch_second() -> None:
+        nonlocal called_second
+        called_second += 1
+
+    with pytest.raises(RuntimeError, match="item 1 failed"):
+        asyncio.run(
+            pipeline_second.execute_batch(
+                prepared,
+                meta,
+                bot=bot,
+                edit_message=FakeMessage(msg_id=602),
+                on_applied=latch_second,
+            )
+        )
+    assert called_second == 1
+    assert ledger_fail_second.records == {"jaga": 30.0, "larry": -30.0, "741": 0.0}

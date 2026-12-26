@@ -29,6 +29,7 @@ class PaymentLedger:
         )
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._worker_thread: threading.Thread | None = None
+        self._stop_requested: bool = False
         self._lifecycle_lock = threading.Lock()
 
     def _get_repo(self) -> Any:
@@ -61,8 +62,10 @@ class PaymentLedger:
         """Start the background Firestore sync worker thread (idempotent)."""
         with self._lifecycle_lock:
             if self._worker_thread is None or not self._worker_thread.is_alive():
+                self._stop_requested = False
                 self._worker_thread = threading.Thread(
                     target=self._firebase_worker,
+                    name="payment-ledger-worker",
                     daemon=False,
                 )
                 self._worker_thread.start()
@@ -74,10 +77,13 @@ class PaymentLedger:
             if worker is None:
                 return
             if worker.is_alive():
-                self._queue.put(None)
-                self._queue.join()
+                if not self._stop_requested:
+                    self._queue.put(None)
+                    self._stop_requested = True
                 worker.join(timeout=timeout)
-            self._worker_thread = None
+            if not worker.is_alive():
+                self._worker_thread = None
+                self._stop_requested = False
 
     def _firebase_worker(self) -> None:
         while True:
@@ -95,6 +101,8 @@ class PaymentLedger:
                         repo.update_user_balance(
                             task["user"], task["balance"], task["timestamp"]
                         )
+                    case _:
+                        logger.warning("Unknown ledger sync task type: %r", task)
             except Exception:
                 logger.exception("Failed to process ledger sync task: %r", task)
             finally:

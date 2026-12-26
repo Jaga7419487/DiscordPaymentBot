@@ -282,25 +282,27 @@ class PaymentPipeline:
 
         # Step 1: Apply all balance mutations contiguously with no await between transfers.
         applied: list[AppliedPayment] = []
-        for item in prepared:
-            update = self.ledger.apply_transfer(
-                item.payers, item.payees, item.actual_amount, meta.timestamp
-            )
-            applied.append(
-                AppliedPayment(
-                    draft=item.draft,
-                    payers=item.payers,
-                    payees=item.payees,
-                    operation_text=item.operation_text,
-                    actual_amount=item.actual_amount,
-                    reason_text=item.reason_text,
-                    log_content=item.log_content,
-                    update=update,
-                    log_ref=None,
+        try:
+            for item in prepared:
+                update = self.ledger.apply_transfer(
+                    item.payers, item.payees, item.actual_amount, meta.timestamp
                 )
-            )
-        if on_applied is not None:
-            on_applied()
+                applied.append(
+                    AppliedPayment(
+                        draft=item.draft,
+                        payers=item.payers,
+                        payees=item.payees,
+                        operation_text=item.operation_text,
+                        actual_amount=item.actual_amount,
+                        reason_text=item.reason_text,
+                        log_content=item.log_content,
+                        update=update,
+                        log_ref=None,
+                    )
+                )
+        finally:
+            if applied and on_applied is not None:
+                on_applied()
 
         # Step 2: Write Firestore payment logs (non-blocking & fault-isolated).
         warnings: list[str] = []
@@ -434,32 +436,38 @@ class PaymentPipeline:
                 and len(applied) == 1
             )
 
+            async def _resolve_undo_log_channel(context: str) -> Any:
+                if log_channel is not None:
+                    return log_channel
+                try:
+                    return await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
+                except Exception:
+                    logger.exception(
+                        "Failed to resolve Discord log channel %s during %s",
+                        LOG_CHANNEL_ID,
+                        context,
+                    )
+                    return None
+
             if is_edit:
                 item = applied[0]
                 self.ledger.apply_transfer(
                     item.payees, item.payers, item.actual_amount, cancelled_at
                 )
                 if undo_view.message is not None:
-                    await undo_view.message.reply(
-                        B(
-                            "Undo has been executed for editing!\n"
-                            "-# Loading new UI panel for editing..."
-                        )
-                    )
-
-                undo_log_channel = log_channel
-                if undo_log_channel is None:
                     try:
-                        undo_log_channel = await _get_or_fetch_channel(
-                            bot, LOG_CHANNEL_ID
+                        await undo_view.message.reply(
+                            B(
+                                "Undo has been executed for editing!\n"
+                                "-# Loading new UI panel for editing..."
+                            )
                         )
                     except Exception:
                         logger.exception(
-                            "Failed to resolve Discord log channel %s during edit undo",
-                            LOG_CHANNEL_ID,
+                            "Failed to post edit-undo reply for %r", item.log_content
                         )
-                        undo_log_channel = None
 
+                undo_log_channel = await _resolve_undo_log_channel("edit undo")
                 await self._record_undo_item(
                     item,
                     undo_user=undo_user,
@@ -477,17 +485,7 @@ class PaymentPipeline:
                     item.payees, item.payers, item.actual_amount, cancelled_at
                 )
 
-            undo_log_channel = log_channel
-            if undo_log_channel is None:
-                try:
-                    undo_log_channel = await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
-                except Exception:
-                    logger.exception(
-                        "Failed to resolve Discord log channel %s during undo",
-                        LOG_CHANNEL_ID,
-                    )
-                    undo_log_channel = None
-
+            undo_log_channel = await _resolve_undo_log_channel("undo")
             for item in reversed_applied:
                 await self._record_undo_item(
                     item,
@@ -503,7 +501,10 @@ class PaymentPipeline:
                 else "All records have been undone!"
             )
             if undo_view.message is not None:
-                await undo_view.message.reply(B(reply_text))
+                try:
+                    await undo_view.message.reply(B(reply_text))
+                except Exception:
+                    logger.exception("Failed to post undo confirmation reply")
 
         if wait_for_undo:
             await _watch_undo_view()

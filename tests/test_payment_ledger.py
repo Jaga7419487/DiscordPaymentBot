@@ -154,3 +154,46 @@ def test_importing_payment_ledger_does_not_eager_import_firebase_or_payment_logi
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_stop_worker_respects_timeout_and_preserves_live_worker():
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+    ts = datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc)
+
+    class BlockingRepo:
+        def __init__(self):
+            self.events = []
+
+        def update_user_balance(self, user, balance, timestamp):
+            started.set()
+            release.wait(timeout=5.0)
+            self.events.append(("payment", user, balance, timestamp))
+
+    repo = BlockingRepo()
+    ledger = PaymentLedger(repo=repo, initial_records={"jaga": 0.0, "larry": 0.0})
+    ledger.start_worker()
+    worker = ledger._worker_thread
+    assert worker is not None
+    assert worker.name == "payment-ledger-worker"
+
+    try:
+        ledger.apply_transfer("larry", "jaga", 15.0, ts)
+        assert started.wait(timeout=2.0), "worker never reached blocking repo call"
+
+        t0 = time.monotonic()
+        ledger.stop_worker(timeout=0.05)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 0.5, f"stop_worker hung for {elapsed:.3f}s despite timeout=0.05"
+        assert worker.is_alive()
+        assert ledger._worker_thread is worker
+    finally:
+        release.set()
+
+    ledger.stop_worker(timeout=2.0)
+    assert not worker.is_alive()
+    assert ledger._worker_thread is None
+    assert len(repo.events) == 2
