@@ -330,6 +330,7 @@ BOT_DESCRIPTION = """
 - `!create <name>`: Create a new user in the payment system. Use this in the payment channel.
 - `!delete <name>`: Delete a user with no outstanding balance. Use this in the payment channel.
 - `!pm`: Open the payment UI to enter a record manually.
+- `!pm [title]` + image attachment: Parse a receipt with AI and open a web splitter link (up to 3-word title).
 - `!pm <payees> <owe|payback|pay|paid> <receiver> <amount> [-CUR] [sc] [reason]`: Record a payment directly.
   - `<payees>`: One or more users separated by commas, with no spaces.
   - `<owe|payback|pay|paid>`: Choose whether the listed users owe or pay back.
