@@ -16,6 +16,7 @@ logs (collection)
 │   ├── amount (payment): <number>
 │   ├── reason (payment): <string>
 │   ├── cancelled (payment): <boolean>
+│   ├── sessionId (payment, optional): <uuid string>
 
 bots (collection)
 ├── id (document)
@@ -29,6 +30,24 @@ bookkeeping (collection)
 │   ├── category: <any>
 │   ├── name: <string>
 │   ├── amount: <number>
+
+sessions (collection)
+├── sessionId (document)
+│   ├── sessionId: <uuid string>
+│   ├── status: <PROCESSING | READY | ERROR | SUBMITTING | SUBMITTED>
+│   ├── createdAt: <timestamp>
+│   ├── expiresAt: <timestamp>
+│   ├── discordInfo: <map> {userId, userName, channelId, messageId}
+│   ├── imageUrl: <string>
+│   ├── users: <list<string>>
+│   ├── defaultPayer: <string | null>
+│   ├── titleHint: <string>
+│   ├── payload: <map | null> {title, currency, serviceChargeDetected, items: [{id, name, price}]}
+│   ├── llmMeta: <map | null> {provider, model, reasoningEffort, latencyMs}
+│   ├── error: <string | null>
+│   ├── submittedAt: <timestamp | null>
+│   ├── submittedResult: <map | null> {payer, title, currency, serviceCharge, exchangeRate, records: [{debtor, amount}]}
+│   ├── warning (optional): <string>
 
 type
 - payment: !pm
