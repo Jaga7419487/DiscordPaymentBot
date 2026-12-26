@@ -1,7 +1,7 @@
 # Payment Pipeline & Stateful Boundary Refactor — Design Spec
 
 **Date:** 2026-12-26
-**Status:** Draft (pending user approval)
+**Status:** Approved
 **Related Issues:** Supersedes [#5 — Payment Input Refactor](https://github.com/Jaga7419487/DiscordPaymentBot/issues/5) (updated for PR #6 / Issue #3) and addresses the concrete stateful-encapsulation slice of [#4 — Refactor codebase to class-based structure](https://github.com/Jaga7419487/DiscordPaymentBot/issues/4).
 
 ---
@@ -59,7 +59,7 @@ The goal is **keeping the codebase clean, unified, and naturally testable** with
 ## 3. Constraints
 
 - **Runtime & tooling:** Python `>=3.11.11`, managed by `uv`, deployed on Koyeb (`Procfile: web: python src/main.py`) with `discord.py` and FastAPI/Uvicorn sharing one `asyncio` event loop.
-- **Firestore compatibility (`documentation/database_structure.txt`):**
+- **Firestore compatibility (`docs/database_structure.txt`, moved from `documentation/`):**
   - `users/{username}` (`balance`, `lastUpdated`) — unchanged.
   - `logs/{logId}` — preserve all existing fields (`type`, `timestamp`, `channel`, `enteredBy`, `command`, `payers`, `operation`, `payees`, `amount`, `reason`, `cancelled`, optional `sessionId`) and add `source_message_id: int` (omitted only if unavailable/non-integer).
   - No new collections or composite indexes.
@@ -118,7 +118,8 @@ Use these terms consistently across code and tests:
 | `src/session_service.py` | Shrink | Remove `_post_discord_confirmation_and_schedule_undo`, `_default_build_reason_text`, `_default_build_currency_text`, and duplicate apply/log loops; delegate execution to `PaymentPipeline`; switch `get_default_store()` to `get_firebase_manager().sessions_ref`; pass `source_message_id` from `discordInfo["messageId"]`. |
 | `src/backend.py` | Minor update | Accept `ledger` and `payment_pipeline` in `configure_app` / `start_fastapi`; stop `app.state.ledger` in `lifespan` instead of probing `sys.modules`; forward `payment_pipeline` to `submit_session`. |
 | `src/main.py` | Minor update | Initialize runtime (`ledger.load()`, `ledger.start_worker()`) inside `start_bot()` before `bot.run(BOT_KEY)`, pass `ledger`/`pipeline` into `start_background_tasks` → `start_fastapi`, and `ledger.stop_worker()` in `finally`. |
-| `documentation/database_structure.txt` | Update | Document additive `source_message_id (payment, optional): <integer>` field on `logs`. |
+| `documentation/database_structure.txt` → `docs/database_structure.txt` | Move & update | Relocate to `docs/` and document additive `source_message_id (payment, optional): <integer>` field on `logs`. |
+| `documentation/naming_conventions.txt` → `docs/naming_conventions.txt` | Move | Relocate to `docs/` (contents unchanged); remove now-empty `documentation/` directory. |
 | `tests/` | Update & add | Remove `sys.modules` reload hack in `tests/test_discord_image_trigger.py`; add `source_message_id` assertion in `tests/test_backend_sessions.py`; add unit tests for lazy `FirebaseManager`, `PaymentLedger`, `classify`, `TextSource`, `UISource`, and `PaymentPipeline`. |
 
 Unchanged modules: `src/utils.py`, `src/split_math.py`, `src/session_store.py`, `src/bookkeeping.py`, `src/encryption.py`, `src/ping_worker.py`, `src/config_logger.py`, `src/constants.py`, `src/llm/*`, `frontend/*`.
@@ -398,7 +399,7 @@ These details were settled cleanly without needing extra user back-and-forth (pl
 2. **Unified `command` field in Firestore logs:** All Discord `!pm` flows (single-line, multi-line, UI) write `ctx.message.content` (replacing multi-line's old `log_content` exception); web receipt splits keep `f"!pm (image) {clean_title}".strip()`.
 3. **Uniform `-# Line N: <error>` format in `TextSource`:** Single-line and multi-line invalid text inputs use the same error format.
 4. **Confirmation embed formatting:** `N == 1` uses `-# Updated records:` and `N > 1` uses `-# Updated:` with order-preserving deduplicated mentions across all flows (including receipt splits).
-5. **Docs placement:** Update `documentation/database_structure.txt` for `source_message_id` and keep glossary/rationale in this spec instead of adding standalone `CONTEXT.md` or `docs/adr/` files.
+5. **Docs placement:** Move both `.txt` files from `documentation/` to `docs/`, update `docs/database_structure.txt` for `source_message_id`, and keep glossary/rationale in this spec instead of adding standalone `CONTEXT.md` or `docs/adr/` files.
 6. **Dead code cleanup:** Delete unused `show_payment_logs` from `payment_logic.py` (while keeping `firebase_manager.get_payment_logs` for facade compatibility).
 7. **Test double compatibility:** Keep `payment_ops` support in `session_service.submit_session` via a small `PaymentPipeline.from_payment_ops` adapter so the 1,247-line `tests/test_backend_sessions.py` suite stays intact while exercising the unified pipeline.
 8. **Fail-fast default runtime getters:** `get_default_ledger()` and `get_default_pipeline()` raise `RuntimeError` if called before `init_payment_runtime()` or `set_default_runtime(...)`, avoiding silent empty state or accidental Firestore/thread startup in tests or scripts.
