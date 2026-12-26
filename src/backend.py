@@ -2,7 +2,6 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
-import sys
 import time
 from typing import Any
 
@@ -41,14 +40,11 @@ async def lifespan(target_app: FastAPI):
 
     # Shutdown code here
     logger.info("FastAPI is shutting down!")
-    if (
-        getattr(target_app.state, "payment_ops", None) is None
-        and "payment.payment_logic" in sys.modules
-    ):
-        payment_logic = sys.modules["payment.payment_logic"]
-        terminate = getattr(payment_logic, "terminate_worker", None)
-        if callable(terminate):
-            terminate()
+    ledger = getattr(target_app.state, "ledger", None)
+    if ledger is not None:
+        stop_worker = getattr(ledger, "stop_worker", None)
+        if callable(stop_worker):
+            stop_worker()
 
 
 def _mount_static(target_app: FastAPI, frontend_dir: Path) -> None:
@@ -81,6 +77,8 @@ def configure_app(
     store=None,
     event_bus=None,
     payment_ops=None,
+    payment_pipeline=None,
+    ledger=None,
     frontend_dir: Path | str | None = None,
 ) -> FastAPI:
     """Configure app dependencies and static directory (used for test injection)."""
@@ -91,6 +89,8 @@ def configure_app(
     target_app.state.store = store
     target_app.state.event_bus = event_bus
     target_app.state.payment_ops = payment_ops
+    target_app.state.payment_pipeline = payment_pipeline
+    target_app.state.ledger = ledger
     target_app.state.frontend_dir = resolved_frontend
     _mount_static(target_app, resolved_frontend)
     return target_app
@@ -224,6 +224,7 @@ async def submit_session_endpoint(
     event_bus = _get_event_bus(request.app)
     bot = getattr(request.app.state, "bot", None)
     payment_ops = getattr(request.app.state, "payment_ops", None)
+    payment_pipeline = getattr(request.app.state, "payment_pipeline", None)
     try:
         return await submit_session(
             body=body,
@@ -231,6 +232,7 @@ async def submit_session_endpoint(
             store=store,
             event_bus=event_bus,
             payment_ops=payment_ops,
+            payment_pipeline=payment_pipeline,
         )
     except SplitValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -244,8 +246,12 @@ async def submit_session_endpoint(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-async def start_fastapi(bot=None):
+async def start_fastapi(bot=None, *, ledger=None, payment_pipeline=None):
     app.state.bot = bot
+    if ledger is not None:
+        app.state.ledger = ledger
+    if payment_pipeline is not None:
+        app.state.payment_pipeline = payment_pipeline
     config = uvicorn.Config(
         app, host="0.0.0.0", port=8000, log_level="info", loop="asyncio"
     )

@@ -7,32 +7,30 @@ import re
 import time
 import uuid
 from datetime import datetime
-from types import SimpleNamespace
 from typing import Any
 
-import discord
 import httpx
 
 from config_logger import get_logger
 from constants import (
     LLM_TIMEOUT_SECONDS,
-    LOG_CHANNEL_ID,
     PAYMENT_CHANNEL_ID,
     ROUND_OFF_DP,
     SESSION_TTL_SECONDS,
     SUPPORTED_CURRENCY,
     TIMEZONE,
     UNIFIED_CURRENCY,
-    USER_MAPPING,
 )
 from llm import LLMConfigError, LLMError, extract_receipt
+from payment.formatting import build_currency_text, build_reason_text
+from payment.models import BatchMetadata, PreparedPayment
+from payment.pipeline import PaymentPipeline
 from session_store import (
     SessionEventBus,
     SessionNotFoundError,
     SessionStore,
 )
 from split_math import SplitValidationError, compute_split
-from utils import B, channel_to_text
 
 logger = get_logger(__name__)
 
@@ -321,212 +319,28 @@ async def process_receipt_session(
             )
 
 
-def _default_build_reason_text(reason: str) -> str:
-    if reason:
-        if reason[0] in "(（" and reason[-1] in "）)":
-            return " " + reason
-        return f" ({reason})"
-    return ""
-
-
-def _default_build_currency_text(currency: str, exchange_rate: float) -> str:
-    if currency != UNIFIED_CURRENCY:
-        return f" [{currency}(1) -> {UNIFIED_CURRENCY}({exchange_rate})]"
-    return ""
-
-
-def _get_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _resolve_payment_ops(payment_ops: Any) -> SimpleNamespace:
-    if payment_ops is None:
-        import firebase_manager
-        from payment import payment_logic
-        from payment.payment_ui import UndoView
-
-        return SimpleNamespace(
-            user_list=payment_logic.user_list,
-            payment_handling=payment_logic.payment_handling,
-            exchange_currency=payment_logic.exchange_currency,
-            build_reason_text=payment_logic.build_reason_text,
-            build_currency_text=payment_logic.build_currency_text,
-            write_log=firebase_manager.write_log,
-            update_log=firebase_manager.update_log,
-            undo_view_cls=UndoView,
+def _resolve_payment_pipeline(
+    payment_pipeline: Any,
+    payment_ops: Any,
+) -> Any:
+    if payment_pipeline is not None:
+        return payment_pipeline
+    if payment_ops is not None:
+        return PaymentPipeline.from_payment_ops(
+            payment_ops, task_tracker=track_background_task
         )
+    from payment.payment_logic import get_default_pipeline
 
-    undo_view_cls = _get_attr_or_key(payment_ops, "undo_view_cls")
-    if undo_view_cls is None:
-        from payment.payment_ui import UndoView
-
-        undo_view_cls = UndoView
-
-    return SimpleNamespace(
-        user_list=_get_attr_or_key(payment_ops, "user_list"),
-        payment_handling=_get_attr_or_key(payment_ops, "payment_handling"),
-        exchange_currency=_get_attr_or_key(payment_ops, "exchange_currency"),
-        build_reason_text=_get_attr_or_key(
-            payment_ops, "build_reason_text", _default_build_reason_text
-        ),
-        build_currency_text=_get_attr_or_key(
-            payment_ops, "build_currency_text", _default_build_currency_text
-        ),
-        write_log=_get_attr_or_key(payment_ops, "write_log"),
-        update_log=_get_attr_or_key(payment_ops, "update_log"),
-        undo_view_cls=undo_view_cls,
-    )
+    return get_default_pipeline()
 
 
-async def _get_or_fetch_channel(bot: Any, channel_id: int) -> Any:
-    channel = bot.get_channel(channel_id)
-    if channel is None and hasattr(bot, "fetch_channel"):
-        channel = await bot.fetch_channel(channel_id)
-    return channel
-
-
-async def _post_discord_confirmation_and_schedule_undo(
-    *,
-    bot: Any,
-    session_doc: dict,
-    processed_txns: list[dict[str, Any]],
-    submitted_by: str,
-    ops: SimpleNamespace,
-) -> list[str]:
-    if bot is None:
-        raise RuntimeError("Discord bot instance is not attached.")
-
-    discord_info = session_doc.get("discordInfo") or {}
-    update_blocks = [
-        f"`{txn['log_content']}`\n-# Updated:\n{txn['update']}"
-        for txn in processed_txns
-    ]
-    mentioned_ids: list[str] = []
-    seen_ids: set[str] = set()
-    for txn in processed_txns:
-        for user_name in txn["ppl_to_pay"].split(",") + [txn["ppl_get_paid"]]:
-            uid = USER_MAPPING.get(user_name)
-            if uid and uid not in seen_ids:
-                seen_ids.add(uid)
-                mentioned_ids.append(uid)
-
-    mention_text = " ".join(f"<@{uid}>" for uid in mentioned_ids)
-    mention_text = f"\n-# {mention_text}" if mention_text else ""
-    combined_response = "\n\n".join(update_blocks) + mention_text
-
-    owner_id_raw = discord_info.get("userId")
-    owner_id = int(owner_id_raw) if owner_id_raw is not None else 0
-    undo_view = ops.undo_view_cls(owner_id, False, combined_response)
-
-    image_url = session_doc.get("imageUrl")
-    if image_url and getattr(undo_view, "embed_text", None) is not None:
-        undo_view.embed_text.set_image(url=image_url)
-
-    channel_id_raw = discord_info.get("channelId")
-    channel_id = int(channel_id_raw) if channel_id_raw is not None else PAYMENT_CHANNEL_ID
-    channel = await _get_or_fetch_channel(bot, channel_id)
-    if channel is None:
-        raise RuntimeError(f"Discord channel {channel_id} not found.")
-
-    sent_msg = None
-    message_id_raw = discord_info.get("messageId")
-    if message_id_raw is not None:
-        try:
-            orig_msg = await channel.fetch_message(int(message_id_raw))
-            sent_msg = await orig_msg.reply(
-                view=undo_view, embed=undo_view.embed_text
-            )
-        except (discord.NotFound, discord.HTTPException):
-            sent_msg = None
-
-    if sent_msg is None:
-        sent_msg = await channel.send(view=undo_view, embed=undo_view.embed_text)
-
-    undo_view.message = sent_msg
-    channel_label = channel_to_text(channel)
-
-    log_warnings: list[str] = []
-    log_channel = None
+def _parse_optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        log_channel = await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
-        if log_channel is not None:
-            for txn in processed_txns:
-                await log_channel.send(txn["log_content"])
-    except Exception:
-        logger.exception(
-            "Failed to post audit logs to Discord log channel %s", LOG_CHANNEL_ID
-        )
-        log_warnings.append(
-            "Balances were recorded, but sending audit logs to the Discord log channel failed."
-        )
-
-    async def _watch_undo_view() -> None:
-        await undo_view.wait()
-        if not getattr(undo_view, "undo", False):
-            return
-
-        cancelled_at = getattr(undo_view, "cancelled_at", None) or datetime.now(TIMEZONE)
-        if hasattr(cancelled_at, "astimezone"):
-            cancelled_at = cancelled_at.astimezone(TIMEZONE)
-        undo_user = getattr(undo_view, "undo_user", None) or submitted_by
-
-        undo_log_channel = log_channel
-        if undo_log_channel is None:
-            try:
-                undo_log_channel = await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
-            except Exception:
-                logger.exception(
-                    "Failed to resolve Discord log channel %s during undo",
-                    LOG_CHANNEL_ID,
-                )
-                undo_log_channel = None
-
-        reversed_txns = list(reversed(processed_txns))
-        # Reverse in-memory balances contiguously before yielding to I/O.
-        for txn in reversed_txns:
-            ops.payment_handling(
-                txn["ppl_get_paid"],
-                txn["ppl_to_pay"],
-                txn["actual_amount"],
-                cancelled_at,
-            )
-
-        for txn in reversed_txns:
-            if txn["log_ref"] is not None:
-                await asyncio.to_thread(
-                    ops.update_log, txn["log_ref"], cancelled=True
-                )
-            undo_log = f"{undo_user}: __UNDO__ **[**{txn['log_content']}**]**"
-            if undo_log_channel is not None:
-                try:
-                    await undo_log_channel.send(undo_log)
-                except Exception:
-                    logger.exception(
-                        "Failed to post undo log to Discord log channel %s",
-                        LOG_CHANNEL_ID,
-                    )
-            await asyncio.to_thread(
-                ops.write_log,
-                "manage",
-                channel_label,
-                undo_user,
-                "undo",
-                cancelled_at,
-                cancelledRecord=txn["log_content"],
-            )
-
-        reply_text = (
-            "Undo has been executed!"
-            if len(processed_txns) == 1
-            else "All records have been undone!"
-        )
-        if undo_view.message is not None:
-            await undo_view.message.reply(B(reply_text))
-
-    track_background_task(_watch_undo_view())
-    return log_warnings
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 async def submit_session(
@@ -536,6 +350,7 @@ async def submit_session(
     event_bus: SessionEventBus,
     *,
     payment_ops: Any = None,
+    payment_pipeline: Any = None,
 ) -> dict:
     """Validate, atomically claim, apply payments, post Discord confirmation, and finalize."""
     if not isinstance(body, dict):
@@ -546,7 +361,7 @@ async def submit_session(
         raise SplitValidationError("sessionId is required.")
     session_id = raw_session_id.strip()
 
-    ops = _resolve_payment_ops(payment_ops)
+    pipeline = _resolve_payment_pipeline(payment_pipeline, payment_ops)
     session_doc, prev_status = await asyncio.to_thread(
         store.claim_for_submit, session_id
     )
@@ -566,7 +381,7 @@ async def submit_session(
         if not isinstance(service_charge, bool):
             raise SplitValidationError("serviceCharge must be a boolean.")
 
-        valid_users = list(ops.user_list or ())
+        valid_users = list(pipeline.users or ())
         items = body.get("items")
 
         # Validate payer, currency, items, owners, and negative net debtors before external FX calls.
@@ -585,7 +400,7 @@ async def submit_session(
         if preliminary.currency != UNIFIED_CURRENCY:
             try:
                 _, exchange_rate = await asyncio.to_thread(
-                    ops.exchange_currency, preliminary.currency, 1.0
+                    pipeline.exchange_fn, preliminary.currency, 1.0
                 )
                 if (
                     isinstance(exchange_rate, bool)
@@ -625,79 +440,67 @@ async def submit_session(
         msg_time = datetime.now(TIMEZONE)
         discord_info = session_doc.get("discordInfo") or {}
         submitted_by = str(discord_info.get("userName") or "unknown")
-        reason_text = ops.build_reason_text(effective_title)
-        currency_text = ops.build_currency_text(
+        reason_fn = getattr(pipeline, "build_reason_text", build_reason_text)
+        currency_fn = getattr(pipeline, "build_currency_text", build_currency_text)
+        reason_text = reason_fn(effective_title)
+        currency_text = currency_fn(
             split_result.currency, split_result.exchange_rate
         )
         log_cmd = f"!pm (image) {clean_title}".strip()
 
-        # Apply all balance updates synchronously without awaiting in between.
-        processed_txns: list[dict[str, Any]] = []
-        for record in split_result.records:
-            update_text = ops.payment_handling(
-                record.debtor, split_result.payer, record.amount, msg_time
+        prepared: list[PreparedPayment] = [
+            PreparedPayment(
+                draft=None,
+                payers=record.debtor,
+                payees=split_result.payer,
+                operation_text="owe",
+                actual_amount=record.amount,
+                reason_text=reason_text,
+                log_content=(
+                    f"{submitted_by}: {record.debtor} owe {split_result.payer} "
+                    f"${record.amount}{reason_text}{currency_text}"
+                ),
             )
+            for record in split_result.records
+        ]
+
+        owner_id = _parse_optional_int(discord_info.get("userId"))
+        channel_id = _parse_optional_int(discord_info.get("channelId"))
+        source_message_id = _parse_optional_int(discord_info.get("messageId"))
+
+        meta = BatchMetadata(
+            author_id=owner_id if owner_id is not None else 0,
+            author_name=submitted_by,
+            channel_label="payment",
+            command_text=log_cmd,
+            timestamp=msg_time,
+            source_message_id=source_message_id,
+            allows_edit=False,
+            embed_image_url=session_doc.get("imageUrl"),
+            extra_log_fields={"sessionId": session_id},
+        )
+
+        def mark_applied() -> None:
+            nonlocal payment_applied
             payment_applied = True
-            log_content = (
-                f"{submitted_by}: {record.debtor} owe {split_result.payer} "
-                f"${record.amount}{reason_text}{currency_text}"
-            )
-            processed_txns.append(
-                {
-                    "ppl_to_pay": record.debtor,
-                    "ppl_get_paid": split_result.payer,
-                    "actual_amount": record.amount,
-                    "log_content": log_content,
-                    "log_ref": None,
-                    "update": update_text,
-                }
-            )
 
-        warnings: list[str] = []
-        for txn in processed_txns:
-            try:
-                txn["log_ref"] = await asyncio.to_thread(
-                    ops.write_log,
-                    "payment",
-                    "payment",
-                    submitted_by,
-                    log_cmd,
-                    msg_time,
-                    payers=txn["ppl_to_pay"],
-                    operation="owe",
-                    payees=txn["ppl_get_paid"],
-                    amount=txn["actual_amount"],
-                    reason=reason_text,
-                    cancelled=False,
-                    sessionId=session_id,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to write payment log for session %s debtor %s",
-                    session_id,
-                    txn["ppl_to_pay"],
-                )
-                warnings.append("Failed to write one or more Firestore payment logs.")
+        execution = await pipeline.execute_batch(
+            prepared,
+            meta,
+            bot=bot,
+            reply_to=(
+                channel_id if channel_id is not None else PAYMENT_CHANNEL_ID,
+                source_message_id,
+            ),
+            wait_for_undo=False,
+            on_applied=mark_applied,
+        )
 
-        try:
-            discord_warnings = await _post_discord_confirmation_and_schedule_undo(
-                bot=bot,
-                session_doc=session_doc,
-                processed_txns=processed_txns,
-                submitted_by=submitted_by,
-                ops=ops,
-            )
-            warnings.extend(discord_warnings)
-        except Exception:
-            logger.exception(
-                "Failed to post Discord confirmation for session %s after balances were updated",
-                session_id,
-            )
-            warnings.append(
-                "Balances were recorded, but posting the Discord confirmation failed."
-            )
-
-        warning = " ".join(dict.fromkeys(warnings)) if warnings else None
+        warning = (
+            " ".join(dict.fromkeys(execution.warnings))
+            if execution.warnings
+            else None
+        )
 
         submitted_result = {
             "payer": split_result.payer,

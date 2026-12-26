@@ -563,11 +563,12 @@ def test_submit_valid_non_hkd_posts_discord_embed_and_rejects_second_submit():
             ("larry", "jaga", 38.5),
         ]
 
-        # write_log called with sessionId for each debtor
+        # write_log called with sessionId and source_message_id for each debtor
         assert len(calls["write_log"]) == 2
         for entry in calls["write_log"]:
             assert entry["log_type"] == "payment"
             assert entry["kwargs"]["sessionId"] == "sess-jpy"
+            assert entry["kwargs"]["source_message_id"] == 1455212140129685574
             assert entry["kwargs"]["cancelled"] is False
             assert entry["kwargs"]["operation"] == "owe"
 
@@ -1239,6 +1240,183 @@ def test_submit_collapses_title_whitespace_and_newlines():
         )
         assert resp.status_code == 200
         assert resp.json()["submittedResult"]["title"] == "Ichiran Ramen Shibuya"
+
+
+def test_submit_session_with_real_payment_pipeline_and_ledger():
+    from payment.ledger import PaymentLedger
+    from payment.pipeline import PaymentPipeline
+
+    async def _run():
+        FakeUndoView.instances.clear()
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        _seed_session(store, "sess-real-pipeline", status="READY")
+
+        orig_msg = FakeDiscordMessage(msg_id=1455212140129685574)
+        payment_ch = FakeDiscordChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg)
+        log_ch = FakeDiscordChannel(LOG_CHANNEL_ID)
+        bot = FakeDiscordBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+
+        ledger = PaymentLedger(initial_records={"jaga": 0.0, "larry": 0.0, "741": 0.0})
+        log_writes: list[dict] = []
+        log_updates: list[tuple] = []
+
+        class FakeLogStore:
+            def write_log(self, log_type, channel, entered_by, cmd, timestamp, **kwargs):
+                ref = f"real-log-{len(log_writes) + 1}"
+                log_writes.append(
+                    {
+                        "ref": ref,
+                        "log_type": log_type,
+                        "channel": channel,
+                        "entered_by": entered_by,
+                        "cmd": cmd,
+                        "timestamp": timestamp,
+                        "kwargs": copy.deepcopy(kwargs),
+                    }
+                )
+                return ref
+
+            def update_log(self, doc_ref, **kwargs):
+                log_updates.append((doc_ref, copy.deepcopy(kwargs)))
+
+        pipeline = PaymentPipeline(
+            ledger,
+            FakeLogStore(),
+            undo_view_cls=FakeUndoView,
+            task_tracker=session_service.track_background_task,
+        )
+
+        result = await submit_session(
+            {
+                "sessionId": "sess-real-pipeline",
+                "payer": "jaga",
+                "title": "Izakaya",
+                "currency": "HKD",
+                "serviceCharge": False,
+                "items": [
+                    {"name": "Yakitori", "price": 60.0, "owners": ["larry"]},
+                    {"name": "Sashimi", "price": 40.0, "owners": ["741"]},
+                ],
+            },
+            bot,
+            store,
+            bus,
+            payment_pipeline=pipeline,
+        )
+
+        assert result["status"] == "SUBMITTED"
+        assert ledger.records == {"jaga": 100.0, "larry": -60.0, "741": -40.0}
+
+        payment_logs = [entry for entry in log_writes if entry["log_type"] == "payment"]
+        assert len(payment_logs) == 2
+        for entry in payment_logs:
+            assert entry["kwargs"]["sessionId"] == "sess-real-pipeline"
+            assert entry["kwargs"]["source_message_id"] == 1455212140129685574
+            assert entry["kwargs"]["cancelled"] is False
+
+        assert len(FakeUndoView.instances) == 1
+        undo_view = FakeUndoView.instances[0]
+        undo_view.trigger_undo(user_name="jaga")
+        await asyncio.sleep(0.05)
+
+        assert ledger.records == {"jaga": 0.0, "larry": 0.0, "741": 0.0}
+        assert log_updates == [
+            ("real-log-2", {"cancelled": True}),
+            ("real-log-1", {"cancelled": True}),
+        ]
+        manage_logs = [entry for entry in log_writes if entry["log_type"] == "manage"]
+        assert len(manage_logs) == 2
+        assert undo_view.message.replies[-1]["content"] == "**All records have been undone!**"
+
+    asyncio.run(_run())
+
+
+def test_backend_lifespan_stops_configured_ledger():
+    stop_calls = 0
+
+    class FakeLedger:
+        def stop_worker(self):
+            nonlocal stop_calls
+            stop_calls += 1
+
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    backend.configure_app(
+        backend.app,
+        bot=None,
+        store=store,
+        event_bus=bus,
+        ledger=FakeLedger(),
+    )
+    try:
+        with TestClient(backend.app) as client:
+            assert client.get("/keep_alive").status_code == 200
+            assert stop_calls == 0
+        assert stop_calls == 1
+    finally:
+        backend.configure_app(backend.app)
+
+
+def test_backend_submit_endpoint_forwards_configured_payment_pipeline():
+    from payment.ledger import PaymentLedger
+    from payment.pipeline import PaymentPipeline
+
+    FakeUndoView.instances.clear()
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    _seed_session(store, "sess-http-pipeline", status="READY")
+
+    orig_msg = FakeDiscordMessage(msg_id=1455212140129685574)
+    payment_ch = FakeDiscordChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg)
+    log_ch = FakeDiscordChannel(LOG_CHANNEL_ID)
+    bot = FakeDiscordBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+
+    ledger = PaymentLedger(initial_records={"jaga": 0.0, "larry": 0.0, "741": 0.0})
+    log_writes: list[dict] = []
+
+    class FakeLogStore:
+        def write_log(self, log_type, channel, entered_by, cmd, timestamp, **kwargs):
+            log_writes.append({"log_type": log_type, "kwargs": copy.deepcopy(kwargs)})
+            return f"http-log-{len(log_writes)}"
+
+        def update_log(self, doc_ref, **kwargs):
+            return None
+
+    pipeline = PaymentPipeline(
+        ledger,
+        FakeLogStore(),
+        undo_view_cls=FakeUndoView,
+    )
+    backend.configure_app(
+        backend.app,
+        bot=bot,
+        store=store,
+        event_bus=bus,
+        payment_pipeline=pipeline,
+        ledger=ledger,
+    )
+    try:
+        with TestClient(backend.app) as client:
+            resp = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-http-pipeline",
+                    "payer": "jaga",
+                    "title": "Coffee",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [{"name": "Latte", "price": 45.0, "owners": ["larry"]}],
+                },
+            )
+            assert resp.status_code == 200
+            assert resp.json()["status"] == "SUBMITTED"
+            assert ledger.records == {"jaga": 45.0, "larry": -45.0, "741": 0.0}
+            assert len(log_writes) == 1
+            assert log_writes[0]["kwargs"]["source_message_id"] == 1455212140129685574
+            assert log_writes[0]["kwargs"]["sessionId"] == "sess-http-pipeline"
+    finally:
+        backend.configure_app(backend.app)
 
 
 def test_no_eager_firebase_or_payment_logic_imports():
