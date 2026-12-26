@@ -109,10 +109,10 @@ def get_default_store() -> SessionStore:
     """Lazily create and return the Firestore-backed default SessionStore."""
     global _default_store
     if _default_store is None:
-        from firebase_manager import sessions_ref
+        from firebase_manager import get_firebase_manager
 
         _default_store = SessionStore(
-            sessions_ref,
+            get_firebase_manager().sessions_ref,
             ttl_seconds=SESSION_TTL_SECONDS,
             stale_processing_seconds=LLM_TIMEOUT_SECONDS + 30.0,
         )

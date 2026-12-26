@@ -35,6 +35,7 @@ def _make_fake_firebase_manager() -> types.ModuleType:
     mod.get_logs = lambda *args, **kwargs: []
     mod.add_bookkeeping_record = lambda *args, **kwargs: None
     mod.sessions_ref = SimpleNamespace()
+    mod.get_firebase_manager = lambda: mod
     return mod
 
 

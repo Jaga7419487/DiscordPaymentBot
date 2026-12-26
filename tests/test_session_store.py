@@ -562,4 +562,21 @@ def test_invalid_session_id_rejected_across_store_methods(bad_id):
 
 
 def test_session_store_does_not_import_firebase_manager():
-    assert "firebase_manager" not in sys.modules
+    import os
+    import subprocess
+    from pathlib import Path
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            'import sys, session_store; assert "firebase_manager" not in sys.modules',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr

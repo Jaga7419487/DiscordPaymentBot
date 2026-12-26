@@ -357,4 +357,21 @@ def test_constants_env_parsing_and_koyeb_untouched():
 
 
 def test_split_math_does_not_import_firebase_manager():
-    assert "firebase_manager" not in sys.modules
+    import os
+    import subprocess
+    from pathlib import Path
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            'import sys, split_math; assert "firebase_manager" not in sys.modules',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
