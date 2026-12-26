@@ -228,12 +228,12 @@ def show_payment_record(author_id=None) -> str:
         for _, record_text in sorted(need_pay_items, key=lambda item: item[0])
     )
 
-    if round(sum, 5) != 0:
-        return "Error in records! Sum of payments is not zero"
-
     zero = zero + "\n" if zero else zero
     take_money = take_money + "\n" if take_money else take_money
     need_pay = need_pay + "\n" if need_pay else need_pay
+
+    if round(sum, 5) != 0:
+        return f"Error in records! Sum of payments is not zero: {sum}\n{zero + take_money + need_pay}"
 
     return (zero + take_money + need_pay) or "Error! No payment records found"
 
