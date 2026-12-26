@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0f172a" />
+    <title>Receipt Splitter · Discord Payment Bot</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Centered full-screen states (initial loading, 404, 410, fatal error) -->
+      <section
+        id="status-screen"
+        class="status-screen"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="status-card">
+          <div id="status-icon" class="status-icon" aria-hidden="true">
+            <div class="spinner"></div>
+          </div>
+          <h1 id="status-title" class="status-title">Loading session…</h1>
+          <p id="status-message" class="status-message">
+            Connecting to your receipt splitting session.
+          </p>
+          <button
+            id="status-retry-btn"
+            type="button"
+            class="secondary-btn"
+            hidden
+          >
+            Try again
+          </button>
+        </div>
+      </section>
+
+      <!-- Main responsive workspace: Mobile pinned split-pane / Desktop 2-column -->
+      <div id="workspace" class="workspace" data-preset="split" hidden>
+        <!-- Pinned Receipt Photo Pane -->
+        <section
+          id="receipt-pane"
+          class="receipt-pane"
+          aria-label="Receipt photo viewer"
+        >
+          <div id="receipt-stage" class="receipt-stage">
+            <div id="receipt-canvas" class="receipt-canvas">
+              <img
+                id="receipt-img"
+                class="receipt-img"
+                alt="Uploaded receipt photo"
+                draggable="false"
+              />
+            </div>
+            <div id="receipt-empty" class="receipt-empty" hidden>
+              Receipt image unavailable
+            </div>
+            <div
+              id="zoom-controls"
+              class="zoom-controls"
+              role="group"
+              aria-label="Receipt zoom controls"
+            >
+              <button
+                id="zoom-out"
+                type="button"
+                class="zoom-btn"
+                aria-label="Zoom out"
+                title="Zoom out"
+              >
+                −
+              </button>
+              <span id="zoom-level" class="zoom-level" aria-live="polite">
+                100%
+              </span>
+              <button
+                id="zoom-in"
+                type="button"
+                class="zoom-btn"
+                aria-label="Zoom in"
+                title="Zoom in"
+              >
+                +
+              </button>
+              <button
+                id="zoom-reset"
+                type="button"
+                class="zoom-btn zoom-reset"
+                aria-label="Reset zoom"
+                title="Reset zoom"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+
+          <!-- 1-tap height presets bar (mobile only) -->
+          <div
+            class="preset-bar"
+            role="group"
+            aria-label="Receipt viewer height"
+          >
+            <span class="preset-label">Receipt</span>
+            <div class="preset-pills">
+              <button
+                type="button"
+                class="preset-btn"
+                data-preset-btn="hide"
+                aria-pressed="false"
+              >
+                Hide
+              </button>
+              <button
+                type="button"
+                class="preset-btn is-active"
+                data-preset-btn="split"
+                aria-pressed="true"
+              >
+                Split
+              </button>
+              <button
+                type="button"
+                class="preset-btn"
+                data-preset-btn="half"
+                aria-pressed="false"
+              >
+                Half
+              </button>
+              <button
+                type="button"
+                class="preset-btn"
+                data-preset-btn="full"
+                aria-pressed="false"
+              >
+                Full
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Scrollable Form + Sticky Footer Pane -->
+        <main id="editor-pane" class="editor-pane">
+          <div id="editor-scroll" class="editor-scroll">
+            <!-- PROCESSING / remote SUBMITTING state -->
+            <section
+              id="processing-panel"
+              class="card processing-card"
+              role="status"
+              aria-live="polite"
+              hidden
+            >
+              <div class="spinner" aria-hidden="true"></div>
+              <h1 id="processing-title" class="processing-title">
+                Reading receipt items…
+              </h1>
+              <p id="processing-desc" class="processing-desc">
+                Extracting dish names, prices, and service charge from your
+                receipt. You can inspect the photo while you wait.
+              </p>
+              <p id="processing-transport" class="processing-meta">
+                Waiting for live update…
+              </p>
+            </section>
+
+            <!-- SUBMITTED read-only confirmation state -->
+            <section
+              id="submitted-panel"
+              class="submitted-panel"
+              aria-label="Submitted split summary"
+              hidden
+            >
+              <div class="card submitted-card">
+                <div class="submitted-header">
+                  <div class="submitted-badge" aria-hidden="true">✓</div>
+                  <div>
+                    <h1 class="submitted-title">Split submitted</h1>
+                    <p class="submitted-subtitle">
+                      Balances updated and summary posted to Discord.
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  id="submitted-warning-banner"
+                  class="banner banner-warn"
+                  role="alert"
+                  hidden
+                >
+                  <div class="banner-body">
+                    <strong class="banner-title">Submitted with notice</strong>
+                    <p id="submitted-warning-text" class="banner-text"></p>
+                  </div>
+                </div>
+
+                <div id="submitted-meta" class="submitted-meta"></div>
+                <p id="submitted-fx-note" class="fx-note" hidden></p>
+
+                <div class="submitted-breakdown">
+                  <div class="section-header">
+                    <h2 class="section-title">Recorded amounts (HKD)</h2>
+                    <span id="submitted-total" class="section-count"></span>
+                  </div>
+                  <div id="submitted-records" class="breakdown-list"></div>
+                </div>
+              </div>
+            </section>
+
+            <!-- READY / ERROR / local SUBMITTING interactive editor -->
+            <section
+              id="editor-form"
+              class="editor-form"
+              aria-label="Receipt split editor"
+              hidden
+            >
+              <!-- Dismissible LLM extraction failure banner -->
+              <div
+                id="parse-error-banner"
+                class="banner banner-warn"
+                role="alert"
+                hidden
+              >
+                <div class="banner-body">
+                  <strong class="banner-title">
+                    Couldn't read receipt automatically
+                  </strong>
+                  <p id="parse-error-text" class="banner-text"></p>
+                </div>
+                <button
+                  id="dismiss-parse-error"
+                  type="button"
+                  class="banner-dismiss"
+                  aria-label="Dismiss notice"
+                >
+                  ×
+                </button>
+              </div>
+
+              <!-- Submit error banner (400 / 409 / 410 / network) -->
+              <div
+                id="submit-error-banner"
+                class="banner banner-error"
+                role="alert"
+                hidden
+              >
+                <div class="banner-body">
+                  <strong class="banner-title">Submission failed</strong>
+                  <p id="submit-error-text" class="banner-text"></p>
+                </div>
+                <button
+                  id="dismiss-submit-error"
+                  type="button"
+                  class="banner-dismiss"
+                  aria-label="Dismiss error"
+                >
+                  ×
+                </button>
+              </div>
+
+              <!-- Receipt Metadata Card -->
+              <section class="card meta-card" aria-label="Receipt details">
+                <div class="field-group">
+                  <span class="field-label">Paid by</span>
+                  <div
+                    id="payer-pills"
+                    class="pill-row"
+                    role="radiogroup"
+                    aria-label="Select who paid"
+                  ></div>
+                </div>
+
+                <div class="meta-grid">
+                  <label class="field-group field-title" for="title-input">
+                    <span class="field-label">Title</span>
+                    <input
+                      id="title-input"
+                      type="text"
+                      class="text-input"
+                      maxlength="120"
+                      placeholder="Restaurant or meal name"
+                      autocomplete="off"
+                    />
+                  </label>
+
+                  <label
+                    class="field-group field-currency"
+                    for="currency-select"
+                  >
+                    <span class="field-label">Currency</span>
+                    <select
+                      id="currency-select"
+                      class="select-input"
+                      aria-label="Receipt currency"
+                    ></select>
+                  </label>
+
+                  <div class="field-group field-sc">
+                    <span class="field-label">Service</span>
+                    <button
+                      id="sc-toggle"
+                      type="button"
+                      class="sc-toggle"
+                      aria-pressed="false"
+                    >
+                      <span class="sc-check" aria-hidden="true"></span>
+                      <span>+10%</span>
+                    </button>
+                  </div>
+                </div>
+
+                <p id="fx-note" class="fx-note" hidden>
+                  Preview shown in <strong id="fx-currency-code"></strong> —
+                  converted to HKD using live rates on submit.
+                </p>
+              </section>
+
+              <!-- Line Items Section -->
+              <section class="items-section" aria-label="Receipt items">
+                <div class="section-header">
+                  <h2 class="section-title">Items</h2>
+                  <span id="items-count" class="section-count">0 items</span>
+                </div>
+                <div id="items-list" class="items-list"></div>
+                <button
+                  id="add-item-btn"
+                  type="button"
+                  class="add-item-btn"
+                >
+                  + Add item
+                </button>
+              </section>
+
+              <!-- Inline Validation Errors (e.g. negative debtor net total) -->
+              <div
+                id="validation-banner"
+                class="validation-banner"
+                role="status"
+                aria-live="polite"
+                hidden
+              ></div>
+
+              <!-- Desktop Inline Live Breakdown (>= 900px) -->
+              <section
+                id="desktop-breakdown"
+                class="card desktop-breakdown"
+                aria-label="Live split summary"
+              >
+                <div class="section-header">
+                  <h2 class="section-title">Live split summary</h2>
+                  <span
+                    id="desktop-breakdown-meta"
+                    class="section-count"
+                  ></span>
+                </div>
+                <div
+                  id="desktop-breakdown-list"
+                  class="breakdown-list"
+                ></div>
+              </section>
+            </section>
+          </div>
+
+          <!-- Sticky Bottom Footer + Expandable Mobile Breakdown Drawer -->
+          <div id="footer-region" class="footer-region" hidden>
+            <div
+              id="breakdown-drawer"
+              class="breakdown-drawer"
+              aria-label="Per-person breakdown"
+              hidden
+            >
+              <div class="drawer-header">
+                <span class="drawer-title">Per-person breakdown</span>
+                <span id="drawer-currency-note" class="drawer-note"></span>
+              </div>
+              <div id="drawer-breakdown-list" class="breakdown-list"></div>
+            </div>
+
+            <footer class="sticky-footer">
+              <button
+                id="summary-toggle-btn"
+                type="button"
+                class="summary-toggle-btn"
+                aria-expanded="false"
+                aria-controls="breakdown-drawer"
+              >
+                <span class="summary-text-wrap">
+                  <span id="summary-primary" class="summary-primary">
+                    Assign items to split
+                  </span>
+                  <span id="summary-secondary" class="summary-secondary"></span>
+                </span>
+                <span
+                  id="summary-chevron"
+                  class="summary-chevron"
+                  aria-hidden="true"
+                >
+                  ▴
+                </span>
+              </button>
+
+              <button
+                id="submit-btn"
+                type="button"
+                class="submit-btn"
+                disabled
+              >
+                <span
+                  id="submit-spinner"
+                  class="btn-spinner"
+                  hidden
+                  aria-hidden="true"
+                ></span>
+                <span id="submit-btn-label">Submit</span>
+              </button>
+            </footer>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

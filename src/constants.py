@@ -1,3 +1,4 @@
+import math
 import os
 
 import pytz
@@ -234,6 +235,35 @@ FIREBASE_KEY = {
 # open exchange rate (for exchange rates)
 OPEN_EXCHANGE_RATE_API_KEY = os.getenv("OPEN_EXCHANGE_RATE_API_KEY")
 
+
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
+# image input / vision llm / web sessions
+APP_PUBLIC_URL: str = os.getenv("APP_PUBLIC_URL", "").strip().rstrip("/")
+LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini"
+LLM_MODEL: str = os.getenv("LLM_MODEL", "").strip()
+LLM_REASONING_EFFORT: str = os.getenv("LLM_REASONING_EFFORT", "").strip()
+LLM_TIMEOUT_SECONDS: float = _parse_positive_float_env("LLM_TIMEOUT_SECONDS", 45.0)
+GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
+OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
+DEEPSEEK_API_KEY: str = os.getenv("DEEPSEEK_API_KEY", "").strip()
+DEEPSEEK_BASE_URL: str = (
+    os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip()
+    or "https://api.deepseek.com"
+)
+SESSION_TTL_SECONDS: int = 2 * 60 * 60
+
 # emoji
 EMOJI_MAPPING = {
     "A": "🇦",
@@ -300,6 +330,7 @@ BOT_DESCRIPTION = """
 - `!create <name>`: Create a new user in the payment system. Use this in the payment channel.
 - `!delete <name>`: Delete a user with no outstanding balance. Use this in the payment channel.
 - `!pm`: Open the payment UI to enter a record manually.
+- `!pm [title]` + image attachment: Parse a receipt with AI and open a web splitter link (up to 3-word title).
 - `!pm <payees> <owe|payback|pay|paid> <receiver> <amount> [-CUR] [sc] [reason]`: Record a payment directly.
   - `<payees>`: One or more users separated by commas, with no spaces.
   - `<owe|payback|pay|paid>`: Choose whether the listed users owe or pay back.

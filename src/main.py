@@ -27,6 +27,7 @@ from payment.payment_logic import (
     show_payment_record,
 )
 from ping_worker import ping_bot
+from session_service import get_default_store, session_cleanup_loop
 from utils import B, channel_to_text, get_emoji
 
 logger = get_logger(__name__)
@@ -43,10 +44,17 @@ class BotState:
         return self.active
 
 
-async def start_background_tasks(bot):
-    """Let the bot to handle background tasks"""
-    bot.loop.create_task(ping_bot())
-    bot.loop.create_task(start_fastapi())
+async def start_background_tasks(bot) -> None:
+    """Let the bot to handle background tasks once per bot instance."""
+    if getattr(bot, "_background_tasks_started", False):
+        return
+    store = get_default_store()
+    bot._background_tasks_started = True
+    bot._background_tasks = [
+        bot.loop.create_task(ping_bot()),
+        bot.loop.create_task(start_fastapi(bot)),
+        bot.loop.create_task(session_cleanup_loop(store)),
+    ]
 
 
 def start_bot():
