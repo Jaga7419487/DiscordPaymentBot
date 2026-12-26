@@ -77,10 +77,16 @@ def test_models_strip_name_and_uppercase_currency():
     assert default_currency.currency == "HKD"
 
     null_fields = ReceiptExtraction.model_validate(
-        {"title": None, "currency": None, "items": [{"name": "Tea", "price": 20}]}
+        {
+            "title": None,
+            "currency": None,
+            "service_charge_detected": None,
+            "items": [{"name": "Tea", "price": 20}],
+        }
     )
     assert null_fields.title == ""
     assert null_fields.currency == "HKD"
+    assert null_fields.service_charge_detected is False
 
 
 def test_prompts_contain_json_keyword_and_discount_instruction():

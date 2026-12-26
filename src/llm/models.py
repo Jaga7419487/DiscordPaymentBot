@@ -55,6 +55,13 @@ class ReceiptExtraction(BaseModel):
             return value.strip().upper() or "HKD"
         return value
 
+    @field_validator("service_charge_detected", mode="before")
+    @classmethod
+    def normalize_service_charge_detected(cls, value: object) -> object:
+        if value is None:
+            return False
+        return value
+
 
 class ExtractionResult(BaseModel):
     extraction: ReceiptExtraction

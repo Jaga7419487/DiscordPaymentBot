@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import Callable
 import copy
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any
 
 from firebase_admin import firestore
@@ -10,6 +11,8 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 STALE_PROCESSING_ERROR_MESSAGE = (
     "Receipt parsing timed out or was interrupted — you can enter items manually."
 )
+
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 class SessionError(Exception):
@@ -80,6 +83,37 @@ class SessionStore:
         self.clock = clock
         self.transaction_runner = transaction_runner
 
+    @staticmethod
+    def _validate_session_id(session_id: str, *, for_create: bool = False) -> None:
+        if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id):
+            if for_create:
+                raise ValueError(f"Invalid session_id: {session_id!r}.")
+            raise SessionNotFoundError(f"Session '{session_id}' not found.")
+
+    def _run_transaction(self, fn: Callable[[Any], Any]) -> Any:
+        if self.transaction_runner is not None:
+            return self.transaction_runner(fn)
+
+        client = getattr(self.collection_ref, "_client", None)
+        if client is None:
+            raise RuntimeError(
+                "Collection reference has no Firestore client and no transaction_runner was provided."
+            )
+
+        transaction = client.transaction()
+        if isinstance(transaction, firestore.Transaction):
+
+            @firestore.transactional
+            def _run_firestore_txn(txn: firestore.Transaction) -> Any:
+                return fn(txn)
+
+            return _run_firestore_txn(transaction)
+
+        if hasattr(transaction, "__enter__"):
+            with transaction as txn:
+                return fn(txn)
+        return fn(transaction)
+
     def _now(self) -> datetime:
         return _normalize_dt(self.clock())
 
@@ -94,6 +128,33 @@ class SessionStore:
         elapsed = (_normalize_dt(now) - _normalize_dt(created_at)).total_seconds()
         return elapsed > self.stale_processing_seconds
 
+    def _recover_stale_processing_txn(
+        self, doc_ref: Any, now: datetime | None = None
+    ) -> tuple[dict | None, bool]:
+        def _recover_in_txn(transaction: Any) -> tuple[dict | None, bool]:
+            snapshot = doc_ref.get(transaction=transaction)
+            if not snapshot.exists:
+                return None, False
+
+            doc = snapshot.to_dict()
+            check_now = now if now is not None else self._now()
+            if (
+                doc.get("status") == "PROCESSING"
+                and not self._is_expired(check_now, doc.get("expiresAt"))
+                and self._is_stale_processing(check_now, doc.get("createdAt"))
+            ):
+                updates = {
+                    "status": "ERROR",
+                    "error": STALE_PROCESSING_ERROR_MESSAGE,
+                }
+                transaction.update(doc_ref, updates)
+                updated = copy.deepcopy(doc)
+                updated.update(updates)
+                return updated, True
+            return doc, False
+
+        return self._run_transaction(_recover_in_txn)
+
     def create_session(
         self,
         session_id: str,
@@ -103,6 +164,7 @@ class SessionStore:
         default_payer: str | None,
         title_hint: str,
     ) -> dict:
+        self._validate_session_id(session_id, for_create=True)
         now = self._now()
         expires_at = now + timedelta(seconds=self.ttl_seconds)
         doc = {
@@ -125,6 +187,7 @@ class SessionStore:
         return copy.deepcopy(doc)
 
     def get_session(self, session_id: str) -> dict:
+        self._validate_session_id(session_id)
         doc_ref = self.collection_ref.document(session_id)
         snapshot = doc_ref.get()
         if not snapshot.exists:
@@ -138,34 +201,40 @@ class SessionStore:
         if doc.get("status") == "PROCESSING" and self._is_stale_processing(
             now, doc.get("createdAt")
         ):
-            updates = {
-                "status": "ERROR",
-                "error": STALE_PROCESSING_ERROR_MESSAGE,
-            }
-            doc_ref.update(updates)
-            doc.update(updates)
+            recovered_doc, _ = self._recover_stale_processing_txn(doc_ref)
+            if recovered_doc is None:
+                raise SessionNotFoundError(f"Session '{session_id}' not found.")
+            if self._is_expired(self._now(), recovered_doc.get("expiresAt")):
+                raise SessionExpiredError(f"Session '{session_id}' has expired.")
+            return recovered_doc
 
         return doc
 
     def mark_ready(self, session_id: str, payload: dict, llm_meta: dict) -> dict:
+        self._validate_session_id(session_id)
         doc_ref = self.collection_ref.document(session_id)
-        snapshot = doc_ref.get()
-        if not snapshot.exists:
-            raise SessionNotFoundError(f"Session '{session_id}' not found.")
 
-        doc = snapshot.to_dict()
-        if doc.get("status") in ("SUBMITTING", "SUBMITTED"):
-            return doc
+        def _mark_ready_in_txn(transaction: Any) -> dict:
+            snapshot = doc_ref.get(transaction=transaction)
+            if not snapshot.exists:
+                raise SessionNotFoundError(f"Session '{session_id}' not found.")
 
-        updates = {
-            "status": "READY",
-            "payload": copy.deepcopy(payload),
-            "llmMeta": copy.deepcopy(llm_meta),
-            "error": None,
-        }
-        doc_ref.update(updates)
-        doc.update(updates)
-        return doc
+            doc = snapshot.to_dict()
+            if doc.get("status") in ("SUBMITTING", "SUBMITTED"):
+                return doc
+
+            updates = {
+                "status": "READY",
+                "payload": copy.deepcopy(payload),
+                "llmMeta": copy.deepcopy(llm_meta),
+                "error": None,
+            }
+            transaction.update(doc_ref, updates)
+            updated = copy.deepcopy(doc)
+            updated.update(updates)
+            return updated
+
+        return self._run_transaction(_mark_ready_in_txn)
 
     def mark_error(
         self,
@@ -173,26 +242,33 @@ class SessionStore:
         error_message: str,
         llm_meta: dict | None = None,
     ) -> dict:
+        self._validate_session_id(session_id)
         doc_ref = self.collection_ref.document(session_id)
-        snapshot = doc_ref.get()
-        if not snapshot.exists:
-            raise SessionNotFoundError(f"Session '{session_id}' not found.")
 
-        doc = snapshot.to_dict()
-        if doc.get("status") in ("SUBMITTING", "SUBMITTED"):
-            return doc
+        def _mark_error_in_txn(transaction: Any) -> dict:
+            snapshot = doc_ref.get(transaction=transaction)
+            if not snapshot.exists:
+                raise SessionNotFoundError(f"Session '{session_id}' not found.")
 
-        updates: dict[str, Any] = {
-            "status": "ERROR",
-            "error": error_message,
-        }
-        if llm_meta is not None:
-            updates["llmMeta"] = copy.deepcopy(llm_meta)
-        doc_ref.update(updates)
-        doc.update(updates)
-        return doc
+            doc = snapshot.to_dict()
+            if doc.get("status") in ("SUBMITTING", "SUBMITTED"):
+                return doc
+
+            updates: dict[str, Any] = {
+                "status": "ERROR",
+                "error": error_message,
+            }
+            if llm_meta is not None:
+                updates["llmMeta"] = copy.deepcopy(llm_meta)
+            transaction.update(doc_ref, updates)
+            updated = copy.deepcopy(doc)
+            updated.update(updates)
+            return updated
+
+        return self._run_transaction(_mark_error_in_txn)
 
     def claim_for_submit(self, session_id: str) -> tuple[dict, str]:
+        self._validate_session_id(session_id)
         doc_ref = self.collection_ref.document(session_id)
 
         def _claim_in_txn(transaction: Any) -> tuple[dict, str]:
@@ -224,36 +300,20 @@ class SessionStore:
             updated["status"] = "SUBMITTING"
             return updated, prev_status
 
-        if self.transaction_runner is not None:
-            return self.transaction_runner(_claim_in_txn)
-
-        client = getattr(self.collection_ref, "_client", None)
-        if client is None:
-            raise RuntimeError(
-                "Collection reference has no Firestore client and no transaction_runner was provided."
-            )
-
-        transaction = client.transaction()
-        if isinstance(transaction, firestore.Transaction):
-
-            @firestore.transactional
-            def _run_firestore_txn(txn: firestore.Transaction) -> tuple[dict, str]:
-                return _claim_in_txn(txn)
-
-            return _run_firestore_txn(transaction)
-
-        if hasattr(transaction, "__enter__"):
-            with transaction as txn:
-                return _claim_in_txn(txn)
-        return _claim_in_txn(transaction)
+        return self._run_transaction(_claim_in_txn)
 
     def revert_submit_claim(self, session_id: str, prev_status: str) -> None:
+        self._validate_session_id(session_id)
         doc_ref = self.collection_ref.document(session_id)
-        snapshot = doc_ref.get()
-        if not snapshot.exists:
-            return
-        if snapshot.to_dict().get("status") == "SUBMITTING":
-            doc_ref.update({"status": prev_status})
+
+        def _revert_in_txn(transaction: Any) -> None:
+            snapshot = doc_ref.get(transaction=transaction)
+            if not snapshot.exists:
+                return
+            if snapshot.to_dict().get("status") == "SUBMITTING":
+                transaction.update(doc_ref, {"status": prev_status})
+
+        self._run_transaction(_revert_in_txn)
 
     def mark_submitted(
         self,
@@ -261,6 +321,7 @@ class SessionStore:
         submitted_result: dict,
         warning: str | None = None,
     ) -> dict:
+        self._validate_session_id(session_id)
         doc_ref = self.collection_ref.document(session_id)
         snapshot = doc_ref.get()
         if not snapshot.exists:
@@ -305,12 +366,10 @@ class SessionStore:
             if created_at is not None and _normalize_dt(created_at) < expired_cutoff:
                 continue
             if self._is_stale_processing(now, created_at):
-                doc_snap.reference.update(
-                    {
-                        "status": "ERROR",
-                        "error": STALE_PROCESSING_ERROR_MESSAGE,
-                    }
+                _, recovered = self._recover_stale_processing_txn(
+                    doc_snap.reference, now=now
                 )
-                recovered_count += 1
+                if recovered:
+                    recovered_count += 1
 
         return deleted_count, recovered_count

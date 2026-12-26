@@ -477,3 +477,24 @@ def test_start_background_tasks_idempotent_on_reconnect(
     assert ping_calls == 1
     assert fastapi_calls == [bot2]
     assert cleanup_calls == [fake_store]
+
+
+def test_exchange_currency_passes_timeout_to_requests_get(isolated_bot_modules, monkeypatch):
+    pl = isolated_bot_modules.payment_logic
+    captured = {}
+
+    class FakeResp:
+        def json(self):
+            return {"rates": {"HKD": 7.8, "JPY": 156.0}}
+
+    def fake_get(url, *, headers=None, timeout=None):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["timeout"] = timeout
+        return FakeResp()
+
+    monkeypatch.setattr(pl.requests, "get", fake_get)
+    converted, rate = pl.exchange_currency("JPY", 100.0)
+    assert captured["timeout"] == 15
+    assert rate == 0.05
+    assert converted == pytest.approx(5.0)

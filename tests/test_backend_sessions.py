@@ -1,9 +1,11 @@
 import asyncio
 import copy
 import json
+import logging
 import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import discord
 import httpx
@@ -11,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import backend
+import session_service
 from constants import LOG_CHANNEL_ID, PAYMENT_CHANNEL_ID, SUPPORTED_CURRENCY
 from llm.models import ExtractedItem, ExtractionResult, LLMError, ReceiptExtraction
 from session_service import (
@@ -1023,6 +1026,219 @@ def test_sse_events_survives_transient_poll_error_and_receives_publish(monkeypat
         assert "sess-poll-err" not in bus._subscribers
 
     asyncio.run(_run())
+
+
+def test_submit_exchange_rate_failure_returns_502_reverts_claim_and_redacts_secret(
+    caplog, monkeypatch
+):
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    _seed_session(store, "sess-fx-fail", status="READY")
+    ops, calls = _make_payment_ops()
+
+    secret = "super-secret-oxr-key"
+
+    def failing_exchange(from_cur: str, amount: float):
+        raise RuntimeError(
+            f"HTTPSConnectionPool: GET https://openexchangerates.org/api/latest.json?app_id={secret}&symbols=HKD%2C{from_cur} timed out"
+        )
+
+    ops.exchange_currency = failing_exchange
+    backend.configure_app(backend.app, bot=None, store=store, event_bus=bus, payment_ops=ops)
+
+    # Enable propagation on DiscordPaymentBot logger so caplog captures emitted records
+    monkeypatch.setattr(logging.getLogger("DiscordPaymentBot"), "propagate", True)
+
+    with caplog.at_level(logging.ERROR, logger="DiscordPaymentBot"):
+        with TestClient(backend.app) as client:
+            resp = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-fx-fail",
+                    "payer": "jaga",
+                    "title": "Tokyo Dinner",
+                    "currency": "JPY",
+                    "serviceCharge": False,
+                    "items": [{"name": "Ramen", "price": 1200.0, "owners": ["larry"]}],
+                },
+            )
+
+    assert resp.status_code == 502
+    assert "exchange rate" in resp.json()["detail"].lower()
+    assert secret not in resp.text
+    assert store.get_session("sess-fx-fail")["status"] == "READY"
+    assert calls["payment_handling"] == []
+
+    # Verify log record was emitted, redacted, and never leaks the secret
+    assert any("Exchange rate lookup failed" in rec.getMessage() for rec in caplog.records)
+    assert "app_id=[REDACTED]" in caplog.text
+    assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("bad_id", ["a/b", "a/b/c", "..", "."])
+def test_invalid_session_ids_return_404_across_api_endpoints(bad_id):
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    ops, _ = _make_payment_ops()
+    backend.configure_app(backend.app, bot=None, store=store, event_bus=bus, payment_ops=ops)
+
+    encoded = quote(bad_id, safe="")
+    with TestClient(backend.app) as client:
+        assert client.get(f"/api/sessions/{encoded}").status_code == 404
+        assert client.get(f"/api/sessions/{encoded}/events").status_code == 404
+        resp = client.post(
+            "/api/submit",
+            json={
+                "sessionId": bad_id,
+                "payer": "jaga",
+                "title": "Dinner",
+                "currency": "HKD",
+                "serviceCharge": False,
+                "items": [{"name": "Item", "price": 50.0, "owners": ["larry"]}],
+            },
+        )
+        assert resp.status_code == 404
+
+
+def test_process_receipt_session_shared_deadline_and_follow_redirects(monkeypatch):
+    monkeypatch.setattr(session_service, "LLM_TIMEOUT_SECONDS", 45.0)
+
+    async def _run():
+        # Case 1: Image download uses follow_redirects=True and shares deadline with extractor
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        _seed_session(store, "sess-budget", status="PROCESSING")
+
+        clock_now = [1000.0]
+        monkeypatch.setattr(session_service.time, "monotonic", lambda: clock_now[0])
+
+        client_kwargs = []
+        received_timeouts = []
+
+        class FakeResponse:
+            content = b"img-bytes"
+            headers = {"content-type": "image/jpeg"}
+
+            def raise_for_status(self):
+                return None
+
+        class SlowDownloadClient:
+            def __init__(self, **kwargs):
+                client_kwargs.append(kwargs)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def get(self, url: str):
+                clock_now[0] += 20.0
+                return FakeResponse()
+
+        async def budget_extractor(
+            image_bytes: bytes, mime_type: str, timeout_seconds: float | None = None
+        ) -> ExtractionResult:
+            received_timeouts.append(timeout_seconds)
+            return ExtractionResult(
+                extraction=ReceiptExtraction(
+                    title="Cafe",
+                    currency="HKD",
+                    service_charge_detected=False,
+                    items=[ExtractedItem(id="item_1", name="Latte", price=40.0)],
+                ),
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                reasoning_effort=None,
+                latency_ms=300,
+            )
+
+        await process_receipt_session(
+            session_id="sess-budget",
+            image_url="https://cdn.discordapp.com/attachments/receipt.jpg",
+            attachment_content_type="image/jpeg",
+            title_hint="Cafe",
+            store=store,
+            event_bus=bus,
+            extractor=budget_extractor,
+            http_client_factory=SlowDownloadClient,
+        )
+
+        assert client_kwargs == [{"timeout": 45.0, "follow_redirects": True}]
+        assert received_timeouts == [25.0]
+        assert store.get_session("sess-budget")["status"] == "READY"
+
+        # Case 2: Download exhausts entire deadline -> times out before invoking extractor
+        _seed_session(store, "sess-exhausted", status="PROCESSING")
+        extractor_called = False
+
+        class ExhaustingDownloadClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def get(self, url: str):
+                clock_now[0] += 50.0
+                return FakeResponse()
+
+        async def should_not_be_called(
+            image_bytes: bytes, mime_type: str, timeout_seconds: float | None = None
+        ):
+            nonlocal extractor_called
+            extractor_called = True
+            raise AssertionError("Extractor must not run after budget exhaustion")
+
+        await process_receipt_session(
+            session_id="sess-exhausted",
+            image_url="https://cdn.discordapp.com/attachments/receipt.jpg",
+            attachment_content_type="image/jpeg",
+            title_hint="Cafe",
+            store=store,
+            event_bus=bus,
+            extractor=should_not_be_called,
+            http_client_factory=ExhaustingDownloadClient,
+        )
+
+        assert extractor_called is False
+        exhausted_doc = store.get_session("sess-exhausted")
+        assert exhausted_doc["status"] == "ERROR"
+        assert "timed out" in exhausted_doc["error"].lower()
+
+    asyncio.run(_run())
+
+
+def test_submit_collapses_title_whitespace_and_newlines():
+    FakeUndoView.instances.clear()
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    _seed_session(store, "sess-title-ws", status="READY")
+
+    orig_msg = FakeDiscordMessage(msg_id=612)
+    payment_ch = FakeDiscordChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg)
+    log_ch = FakeDiscordChannel(LOG_CHANNEL_ID)
+    bot = FakeDiscordBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+    ops, _ = _make_payment_ops()
+    backend.configure_app(backend.app, bot=bot, store=store, event_bus=bus, payment_ops=ops)
+
+    with TestClient(backend.app) as client:
+        resp = client.post(
+            "/api/submit",
+            json={
+                "sessionId": "sess-title-ws",
+                "payer": "jaga",
+                "title": "  Ichiran\n\t  Ramen\r\n   Shibuya  ",
+                "currency": "HKD",
+                "serviceCharge": False,
+                "items": [{"name": "Ramen", "price": 80.0, "owners": ["larry"]}],
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["submittedResult"]["title"] == "Ichiran Ramen Shibuya"
 
 
 def test_no_eager_firebase_or_payment_logic_imports():

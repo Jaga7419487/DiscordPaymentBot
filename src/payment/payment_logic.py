@@ -434,7 +434,7 @@ def exchange_currency(from_cur: str, amount: float) -> tuple[float, float]:
     currencies = to_cur + "%2C" + from_cur
     url = f"https://openexchangerates.org/api/latest.json?app_id={OPEN_EXCHANGE_RATE_API_KEY}&symbols={currencies}"
     headers = {"accept": "application/json"}
-    response = requests.get(url, headers=headers)
+    response = requests.get(url, headers=headers, timeout=15)
     rates = response.json().get("rates", {})
     rate = rates.get(to_cur, 0) / rates.get(from_cur, 1)
     return amount * rate, round(rate, EXCHANGE_RATE_ROUND_OFF_DP)

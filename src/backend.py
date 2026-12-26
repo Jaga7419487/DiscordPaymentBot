@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from config_logger import get_logger
 from session_service import (
+    ExchangeRateError,
     default_event_bus,
     get_default_store,
     serialize_session,
@@ -239,6 +240,8 @@ async def submit_session_endpoint(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SessionExpiredError as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
+    except ExchangeRateError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 async def start_fastapi(bot=None):

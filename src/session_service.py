@@ -1,7 +1,10 @@
 import asyncio
 import copy
+import inspect
+import math
 import os
 import re
+import time
 import uuid
 from datetime import datetime
 from types import SimpleNamespace
@@ -32,6 +35,10 @@ from split_math import SplitValidationError, compute_split
 from utils import B, channel_to_text
 
 logger = get_logger(__name__)
+
+
+class ExchangeRateError(Exception):
+    """Raised when fetching a live exchange rate fails."""
 
 COMMON_CURRENCIES: list[str] = [
     "HKD",
@@ -205,6 +212,17 @@ async def create_receipt_session(
     return doc
 
 
+def _extractor_accepts_timeout(extractor: Any) -> bool:
+    try:
+        sig = inspect.signature(extractor)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.name == "timeout_seconds" or param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return False
+
+
 async def process_receipt_session(
     session_id: str,
     image_url: str,
@@ -217,9 +235,15 @@ async def process_receipt_session(
     http_client_factory=httpx.AsyncClient,
 ) -> None:
     """Download the receipt image, run Vision LLM extraction, and publish the result."""
+    total_timeout = float(LLM_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + total_timeout
     try:
-        async with http_client_factory(timeout=LLM_TIMEOUT_SECONDS) as client:
-            response = await client.get(image_url)
+        async with http_client_factory(
+            timeout=total_timeout, follow_redirects=True
+        ) as client:
+            response = await asyncio.wait_for(
+                client.get(image_url), timeout=total_timeout
+            )
             response.raise_for_status()
             image_bytes = response.content
             response_ct = response.headers.get("content-type")
@@ -227,8 +251,21 @@ async def process_receipt_session(
         if not image_bytes:
             raise ValueError("Downloaded receipt image is empty.")
 
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError(
+                "Receipt processing timed out before LLM extraction."
+            )
+        llm_timeout = remaining if total_timeout < 1.0 else max(1.0, remaining)
+
         mime_type = _resolve_mime_type(response_ct, attachment_content_type)
-        result = await extractor(image_bytes, mime_type)
+        if _extractor_accepts_timeout(extractor):
+            extract_coro = extractor(
+                image_bytes, mime_type, timeout_seconds=llm_timeout
+            )
+        else:
+            extract_coro = extractor(image_bytes, mime_type)
+        result = await asyncio.wait_for(extract_coro, timeout=llm_timeout)
 
         extraction = result.extraction
         title = (extraction.title or "").strip()
@@ -520,7 +557,7 @@ async def submit_session(
         if raw_title is None:
             clean_title = ""
         elif isinstance(raw_title, str):
-            clean_title = raw_title.strip()[:MAX_TITLE_LENGTH]
+            clean_title = " ".join(raw_title.split())[:MAX_TITLE_LENGTH]
         else:
             raise SplitValidationError("title must be a string.")
         effective_title = clean_title or DEFAULT_REASON
@@ -546,9 +583,31 @@ async def submit_session(
         )
 
         if preliminary.currency != UNIFIED_CURRENCY:
-            _, exchange_rate = await asyncio.to_thread(
-                ops.exchange_currency, preliminary.currency, 1.0
-            )
+            try:
+                _, exchange_rate = await asyncio.to_thread(
+                    ops.exchange_currency, preliminary.currency, 1.0
+                )
+                if (
+                    isinstance(exchange_rate, bool)
+                    or not isinstance(exchange_rate, (int, float))
+                    or not math.isfinite(float(exchange_rate))
+                    or float(exchange_rate) <= 0
+                ):
+                    raise ValueError(
+                        f"Invalid exchange rate returned: {exchange_rate!r}"
+                    )
+            except Exception as exc:
+                logger.error(
+                    "Exchange rate lookup failed for session %s (%s -> %s, %s): %s",
+                    session_id,
+                    preliminary.currency,
+                    UNIFIED_CURRENCY,
+                    type(exc).__name__,
+                    _sanitize_secret_text(str(exc)),
+                )
+                raise ExchangeRateError(
+                    "Could not fetch live exchange rate — please try again."
+                ) from None
             split_result = compute_split(
                 payer=preliminary.payer,
                 currency=preliminary.currency,

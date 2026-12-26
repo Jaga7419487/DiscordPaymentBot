@@ -374,5 +374,192 @@ def test_session_event_bus_publish_subscribe_unsubscribe():
     asyncio.run(_run())
 
 
+def test_mark_ready_and_mark_error_transactional_guards_and_missing():
+    txn_calls = 0
+
+    def counting_runner(fn):
+        nonlocal txn_calls
+        txn_calls += 1
+        return fn(FakeTransaction())
+
+    base = datetime(2026, 12, 25, 14, 0, 0, tzinfo=timezone.utc)
+    clock = MutableClock(base)
+    collection = FakeCollectionReference()
+    store = SessionStore(
+        collection,
+        ttl_seconds=7200,
+        stale_processing_seconds=75.0,
+        clock=clock,
+        transaction_runner=counting_runner,
+    )
+
+    with pytest.raises(SessionNotFoundError):
+        store.mark_ready("missing-sess", payload={"title": "X", "items": []}, llm_meta={})
+    with pytest.raises(SessionNotFoundError):
+        store.mark_error("missing-sess", "boom")
+
+    # SUBMITTING must not be overwritten by mark_ready or mark_error
+    _create_sample(store, "sess-submitting")
+    store.mark_ready("sess-submitting", payload={"title": "Orig", "items": []}, llm_meta={"p": 1})
+    store.claim_for_submit("sess-submitting")
+
+    after_ready = store.mark_ready(
+        "sess-submitting",
+        payload={"title": "Overwrite", "items": []},
+        llm_meta={"p": 2},
+    )
+    assert after_ready["status"] == "SUBMITTING"
+    assert after_ready["payload"]["title"] == "Orig"
+    assert collection._docs["sess-submitting"]["status"] == "SUBMITTING"
+    assert collection._docs["sess-submitting"]["payload"]["title"] == "Orig"
+
+    after_err = store.mark_error("sess-submitting", "late timeout")
+    assert after_err["status"] == "SUBMITTING"
+    assert after_err["error"] is None
+    assert collection._docs["sess-submitting"]["status"] == "SUBMITTING"
+    assert collection._docs["sess-submitting"]["error"] is None
+
+    # SUBMITTED must not be overwritten by mark_ready or mark_error
+    store.mark_submitted("sess-submitting", submitted_result={"records": []})
+
+    after_ready_sub = store.mark_ready(
+        "sess-submitting",
+        payload={"title": "Overwrite2", "items": []},
+        llm_meta={"p": 3},
+    )
+    assert after_ready_sub["status"] == "SUBMITTED"
+    assert after_ready_sub["payload"]["title"] == "Orig"
+    assert collection._docs["sess-submitting"]["status"] == "SUBMITTED"
+
+    after_err_sub = store.mark_error("sess-submitting", "very late error")
+    assert after_err_sub["status"] == "SUBMITTED"
+    assert after_err_sub["error"] is None
+    assert collection._docs["sess-submitting"]["status"] == "SUBMITTED"
+
+    # All transactional methods used _run_transaction
+    assert txn_calls >= 8
+
+
+@pytest.mark.parametrize("concurrent_status", ["READY", "SUBMITTED"])
+def test_stale_recovery_does_not_overwrite_ready_or_submitted(concurrent_status):
+    base = datetime(2026, 12, 25, 14, 0, 0, tzinfo=timezone.utc)
+    clock = MutableClock(base)
+    collection = FakeCollectionReference()
+
+    # Track whether a concurrent transition should fire right before the stale-recovery txn reads
+    mutate_on_txn = {"enabled": False, "target_id": None}
+
+    def racing_runner(fn):
+        if mutate_on_txn["enabled"] and mutate_on_txn["target_id"] in collection._docs:
+            collection._docs[mutate_on_txn["target_id"]]["status"] = concurrent_status
+            if concurrent_status == "READY":
+                collection._docs[mutate_on_txn["target_id"]]["payload"] = {"title": "Saved", "items": []}
+            else:
+                collection._docs[mutate_on_txn["target_id"]]["submittedResult"] = {"records": []}
+            mutate_on_txn["enabled"] = False
+        return fn(FakeTransaction())
+
+    store = SessionStore(
+        collection,
+        ttl_seconds=7200,
+        stale_processing_seconds=75.0,
+        clock=clock,
+        transaction_runner=racing_runner,
+    )
+
+    # Case 1: get_session race
+    _create_sample(store, "sess-get-race")
+    clock.advance(seconds=80)
+    mutate_on_txn["enabled"] = True
+    mutate_on_txn["target_id"] = "sess-get-race"
+
+    doc = store.get_session("sess-get-race")
+    assert doc["status"] == concurrent_status
+    assert doc["error"] is None
+    assert collection._docs["sess-get-race"]["status"] == concurrent_status
+    assert collection._docs["sess-get-race"]["error"] is None
+
+    # Case 2: cleanup_expired_and_stale race
+    _create_sample(store, "sess-cleanup-race")
+    clock.advance(seconds=80)
+    mutate_on_txn["enabled"] = True
+    mutate_on_txn["target_id"] = "sess-cleanup-race"
+
+    deleted, recovered = store.cleanup_expired_and_stale()
+    assert deleted == 0
+    assert recovered == 0
+    assert collection._docs["sess-cleanup-race"]["status"] == concurrent_status
+    assert collection._docs["sess-cleanup-race"]["error"] is None
+
+
+def test_revert_submit_claim_runs_in_transaction_and_ignores_non_submitting():
+    txn_calls = 0
+
+    def counting_runner(fn):
+        nonlocal txn_calls
+        txn_calls += 1
+        return fn(FakeTransaction())
+
+    base = datetime(2026, 12, 25, 14, 0, 0, tzinfo=timezone.utc)
+    clock = MutableClock(base)
+    collection = FakeCollectionReference()
+    store = SessionStore(
+        collection,
+        ttl_seconds=7200,
+        stale_processing_seconds=75.0,
+        clock=clock,
+        transaction_runner=counting_runner,
+    )
+
+    _create_sample(store, "sess-proc")
+    store.revert_submit_claim("sess-proc", "ERROR")
+    assert collection._docs["sess-proc"]["status"] == "PROCESSING"
+
+    _create_sample(store, "sess-sub")
+    store.mark_ready("sess-sub", payload={"title": "A", "items": []}, llm_meta={})
+    store.claim_for_submit("sess-sub")
+    store.mark_submitted("sess-sub", submitted_result={"records": []})
+
+    before_calls = txn_calls
+    store.revert_submit_claim("sess-sub", "READY")
+    assert txn_calls == before_calls + 1
+    assert collection._docs["sess-sub"]["status"] == "SUBMITTED"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["a/b", "a/b/c", "..", ".", "", "a" * 129, "has space", "sess.1"],
+)
+def test_invalid_session_id_rejected_across_store_methods(bad_id):
+    store, collection, _ = _make_store()
+
+    # Spy on collection.document to ensure Firestore path traversal is never attempted
+    called_document_ids = []
+    original_document = collection.document
+
+    def spy_document(doc_id: str):
+        called_document_ids.append(doc_id)
+        return original_document(doc_id)
+
+    collection.document = spy_document
+
+    with pytest.raises(ValueError):
+        _create_sample(store, bad_id)
+    with pytest.raises(SessionNotFoundError):
+        store.get_session(bad_id)
+    with pytest.raises(SessionNotFoundError):
+        store.claim_for_submit(bad_id)
+    with pytest.raises(SessionNotFoundError):
+        store.mark_ready(bad_id, payload={"title": "X", "items": []}, llm_meta={})
+    with pytest.raises(SessionNotFoundError):
+        store.mark_error(bad_id, "err")
+    with pytest.raises(SessionNotFoundError):
+        store.revert_submit_claim(bad_id, "READY")
+    with pytest.raises(SessionNotFoundError):
+        store.mark_submitted(bad_id, submitted_result={"records": []})
+
+    assert called_document_ids == []
+
+
 def test_session_store_does_not_import_firebase_manager():
     assert "firebase_manager" not in sys.modules
