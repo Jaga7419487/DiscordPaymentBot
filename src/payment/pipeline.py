@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
+import inspect
 from typing import Any
 
 import discord
 
 from config_logger import get_logger
-from constants import LOG_CHANNEL_ID, TIMEZONE
+from constants import TIMEZONE, UNIFIED_CURRENCY
 from payment.currency import exchange_currency, process_amount
 from payment.formatting import (
     build_currency_text as _default_build_currency_text,
@@ -24,7 +25,7 @@ from payment.models import (
 )
 from payment.parsing import find_first_image_attachment
 from payment.payment_ui import InputView, UndoView
-from payment.router import classify, extract_title_hint
+from payment.router import classify, extract_group_flag, extract_title_hint
 from payment.sources import TextSource, UISource
 from utils import B, channel_to_text
 
@@ -35,6 +36,28 @@ def _get_attr_or_key(obj: Any, name: str, default: Any = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(name, default)
     return getattr(obj, name, default)
+
+
+def _supports_kwarg(callable_obj: Any, kwarg_name: str) -> bool:
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _filter_supported_kwargs(
+    callable_obj: Any, candidate_kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidate_kwargs)
+    return {k: v for k, v in candidate_kwargs.items() if k in params}
 
 
 async def _get_or_fetch_channel(bot: Any, channel_id: int) -> Any:
@@ -180,8 +203,17 @@ class PaymentPipeline:
         drafts: Sequence[PaymentDraft],
         *,
         author_name: str,
+        base_currency: str = UNIFIED_CURRENCY,
+        ledger_name: str = "server",
+        is_main: bool = True,
     ) -> list[PreparedPayment]:
         """Convert user-entered drafts into PreparedPayments ready for ledger mutation."""
+        resolved_base = (base_currency or UNIFIED_CURRENCY).upper()
+        scope_prefix = "" if is_main else f"[{ledger_name}] "
+        base_cur_suffix = (
+            f" {resolved_base}" if (not is_main or resolved_base != "HKD") else ""
+        )
+
         prepared: list[PreparedPayment] = []
         for draft in drafts:
             actual_amount, exchange_rate = await asyncio.to_thread(
@@ -190,13 +222,20 @@ class PaymentPipeline:
                 draft.currency,
                 draft.service_charge,
                 exchange_fn=self.exchange_fn,
+                base_currency=resolved_base,
             )
             reason_text = self.build_reason_text(draft.reason)
             operation_text = "owe" if draft.operation_owe else "pay back"
-            currency_text = self.build_currency_text(draft.currency, exchange_rate)
+            if _supports_kwarg(self.build_currency_text, "base_currency"):
+                currency_text = self.build_currency_text(
+                    draft.currency, exchange_rate, base_currency=resolved_base
+                )
+            else:
+                currency_text = self.build_currency_text(draft.currency, exchange_rate)
             log_content = (
-                f"{author_name}: {draft.ppl_to_pay} {operation_text} "
-                f"{draft.ppl_get_paid} ${actual_amount}{reason_text}{currency_text}"
+                f"{scope_prefix}{author_name}: {draft.ppl_to_pay} {operation_text} "
+                f"{draft.ppl_get_paid} ${actual_amount}{base_cur_suffix}"
+                f"{reason_text}{currency_text}"
             )
 
             if draft.operation_owe:
@@ -225,6 +264,8 @@ class PaymentPipeline:
         cancelled_at: datetime,
         channel_label: str,
         undo_log_channel: Any,
+        meta: BatchMetadata,
+        effective_channel_id: int,
     ) -> None:
         if item.log_ref is not None:
             try:
@@ -244,19 +285,34 @@ class PaymentPipeline:
             except Exception:
                 logger.exception(
                     "Failed to post undo log to Discord log channel %s",
-                    LOG_CHANNEL_ID,
+                    meta.log_channel_id,
                 )
 
         try:
-            await asyncio.to_thread(
-                self.log_store.write_log,
-                "manage",
-                channel_label,
-                undo_user,
-                "undo",
-                cancelled_at,
-                cancelledRecord=item.log_content,
-            )
+            if meta.guild_id is not None and hasattr(self.log_store, "write_guild_log"):
+                await asyncio.to_thread(
+                    self.log_store.write_guild_log,
+                    meta.guild_id,
+                    "manage",
+                    channel_label,
+                    effective_channel_id,
+                    undo_user,
+                    "undo",
+                    cancelled_at,
+                    ledger_id=meta.ledger_id,
+                    ledger_name=meta.ledger_name,
+                    cancelledRecord=item.log_content,
+                )
+            else:
+                await asyncio.to_thread(
+                    self.log_store.write_log,
+                    "manage",
+                    channel_label,
+                    undo_user,
+                    "undo",
+                    cancelled_at,
+                    cancelledRecord=item.log_content,
+                )
         except Exception:
             logger.exception(
                 "Failed to write Firestore manage undo log for %r",
@@ -275,6 +331,7 @@ class PaymentPipeline:
         on_edit: Callable[[PaymentDraft | None], Awaitable[None]] | None = None,
         on_applied: Callable[[], None] | None = None,
         on_warnings: Callable[[list[str]], Awaitable[None]] | None = None,
+        undo_validator: Callable[[str | None, str, Sequence[str]], Any] | None = None,
     ) -> ExecutionResult:
         """Apply a batch of prepared payments, log them, post confirmation, and watch UndoView."""
         if edit_message is None and reply_to is None:
@@ -305,6 +362,14 @@ class PaymentPipeline:
                 on_applied()
 
         # Step 2: Write Firestore payment logs (non-blocking & fault-isolated).
+        effective_channel_id = (
+            meta.channel_id
+            if meta.channel_id is not None
+            else (reply_to[0] if reply_to is not None else 0)
+        )
+        use_guild_log = meta.guild_id is not None and hasattr(
+            self.log_store, "write_guild_log"
+        )
         warnings: list[str] = []
         for item in applied:
             log_kwargs: dict[str, Any] = {
@@ -315,20 +380,37 @@ class PaymentPipeline:
                 "reason": item.reason_text,
                 "cancelled": False,
             }
+            if use_guild_log:
+                log_kwargs["currency"] = meta.base_currency
             log_kwargs.update(meta.extra_log_fields)
             if meta.source_message_id is not None:
                 log_kwargs["source_message_id"] = meta.source_message_id
 
             try:
-                item.log_ref = await asyncio.to_thread(
-                    self.log_store.write_log,
-                    "payment",
-                    meta.channel_label,
-                    meta.author_name,
-                    meta.command_text,
-                    meta.timestamp,
-                    **log_kwargs,
-                )
+                if use_guild_log:
+                    item.log_ref = await asyncio.to_thread(
+                        self.log_store.write_guild_log,
+                        meta.guild_id,
+                        "payment",
+                        meta.channel_label,
+                        effective_channel_id,
+                        meta.author_name,
+                        meta.command_text,
+                        meta.timestamp,
+                        ledger_id=meta.ledger_id,
+                        ledger_name=meta.ledger_name,
+                        **log_kwargs,
+                    )
+                else:
+                    item.log_ref = await asyncio.to_thread(
+                        self.log_store.write_log,
+                        "payment",
+                        meta.channel_label,
+                        meta.author_name,
+                        meta.command_text,
+                        meta.timestamp,
+                        **log_kwargs,
+                    )
             except Exception:
                 logger.exception(
                     "Failed to write Firestore payment log for payers=%r payees=%r",
@@ -338,10 +420,23 @@ class PaymentPipeline:
                 warnings.append("Failed to write one or more Firestore payment logs.")
 
         # Step 3: Build confirmation text and UndoView.
-        confirmation_text = format_confirmation(applied)
-        undo_view = self.undo_view_cls(
-            meta.author_id, meta.allows_edit, confirmation_text
+        confirmation_text = format_confirmation(
+            applied, user_discord_map=meta.user_discord_map
         )
+        scope_display = "Server" if meta.is_main else meta.ledger_name
+        undo_title = (
+            f"Payment record successfully updated! [{scope_display} · {meta.base_currency}]"
+        )
+        if _supports_kwarg(self.undo_view_cls, "title"):
+            undo_view = self.undo_view_cls(
+                meta.author_id, meta.allows_edit, confirmation_text, title=undo_title
+            )
+        else:
+            undo_view = self.undo_view_cls(
+                meta.author_id, meta.allows_edit, confirmation_text
+            )
+            if getattr(undo_view, "embed_text", None) is not None:
+                undo_view.embed_text.title = undo_title
         if (
             meta.embed_image_url
             and getattr(undo_view, "embed_text", None) is not None
@@ -380,7 +475,11 @@ class PaymentPipeline:
                     )
 
                 undo_view.message = sent_msg
-                effective_channel_label = channel_to_text(channel)
+                effective_channel_label = channel_to_text(
+                    channel,
+                    main_payment_channel_id=meta.main_payment_channel_id,
+                    group_payment_channel_ids=meta.group_payment_channel_ids,
+                )
             except Exception:
                 logger.exception(
                     "Failed to post Discord confirmation after balances were updated"
@@ -394,20 +493,22 @@ class PaymentPipeline:
                     undo_task=None,
                 )
 
-        # Step 5: Post audit lines to LOG_CHANNEL_ID (fault-isolated) and notify warnings.
+        # Step 5: Post audit lines to meta.log_channel_id (fault-isolated) and notify warnings.
         log_channel = None
-        try:
-            log_channel = await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
-            if log_channel is not None:
-                for item in applied:
-                    await log_channel.send(item.log_content)
-        except Exception:
-            logger.exception(
-                "Failed to post audit logs to Discord log channel %s", LOG_CHANNEL_ID
-            )
-            warnings.append(
-                "Balances were recorded, but sending audit logs to the Discord log channel failed."
-            )
+        if meta.log_channel_id is not None:
+            try:
+                log_channel = await _get_or_fetch_channel(bot, meta.log_channel_id)
+                if log_channel is not None:
+                    for item in applied:
+                        await log_channel.send(item.log_content)
+            except Exception:
+                logger.exception(
+                    "Failed to post audit logs to Discord log channel %s",
+                    meta.log_channel_id,
+                )
+                warnings.append(
+                    "Balances were recorded, but sending audit logs to the Discord log channel failed."
+                )
 
         deduped_warnings = list(dict.fromkeys(warnings))
         if deduped_warnings and on_warnings is not None:
@@ -421,6 +522,37 @@ class PaymentPipeline:
             await undo_view.wait()
             if not getattr(undo_view, "undo", False):
                 return
+
+            if undo_validator is not None:
+                involved_users = list(
+                    dict.fromkeys(
+                        user
+                        for item in applied
+                        for user in (*item.payers.split(","), *item.payees.split(","))
+                        if user
+                    )
+                )
+                validated_ledger = undo_validator(
+                    meta.guild_id, meta.ledger_id, involved_users
+                )
+                if validated_ledger is None:
+                    if undo_view.message is not None:
+                        try:
+                            await undo_view.message.reply(
+                                B(
+                                    "Cannot undo: the group or one of the users no longer exists."
+                                )
+                            )
+                        except Exception:
+                            logger.exception("Failed to post undo guard refusal reply")
+                    return
+                reverse_ledger = (
+                    validated_ledger
+                    if hasattr(validated_ledger, "apply_transfer")
+                    else self.ledger
+                )
+            else:
+                reverse_ledger = self.ledger
 
             cancelled_at = getattr(undo_view, "cancelled_at", None) or datetime.now(
                 TIMEZONE
@@ -439,19 +571,21 @@ class PaymentPipeline:
             async def _resolve_undo_log_channel(context: str) -> Any:
                 if log_channel is not None:
                     return log_channel
+                if meta.log_channel_id is None:
+                    return None
                 try:
-                    return await _get_or_fetch_channel(bot, LOG_CHANNEL_ID)
+                    return await _get_or_fetch_channel(bot, meta.log_channel_id)
                 except Exception:
                     logger.exception(
                         "Failed to resolve Discord log channel %s during %s",
-                        LOG_CHANNEL_ID,
+                        meta.log_channel_id,
                         context,
                     )
                     return None
 
             if is_edit:
                 item = applied[0]
-                self.ledger.apply_transfer(
+                reverse_ledger.apply_transfer(
                     item.payees, item.payers, item.actual_amount, cancelled_at
                 )
                 if undo_view.message is not None:
@@ -474,6 +608,8 @@ class PaymentPipeline:
                     cancelled_at=cancelled_at,
                     channel_label=effective_channel_label,
                     undo_log_channel=undo_log_channel,
+                    meta=meta,
+                    effective_channel_id=effective_channel_id,
                 )
                 await on_edit(item.draft)
                 return
@@ -481,7 +617,7 @@ class PaymentPipeline:
             reversed_applied = list(reversed(applied))
             # Reverse all in-memory balances contiguously before yielding to async I/O.
             for item in reversed_applied:
-                self.ledger.apply_transfer(
+                reverse_ledger.apply_transfer(
                     item.payees, item.payers, item.actual_amount, cancelled_at
                 )
 
@@ -493,6 +629,8 @@ class PaymentPipeline:
                     cancelled_at=cancelled_at,
                     channel_label=effective_channel_label,
                     undo_log_channel=undo_log_channel,
+                    meta=meta,
+                    effective_channel_id=effective_channel_id,
                 )
 
             reply_text = (
@@ -523,35 +661,116 @@ class PaymentPipeline:
         ctx: Any,
         *,
         prev_draft: PaymentDraft | None = None,
-        receipt_starter: Callable[[Any, Any, str], Awaitable[None]] | None = None,
+        receipt_starter: Callable[..., Awaitable[None]] | None = None,
+        guild_state: Any = None,
+        default_ledger: Any = None,
+        available_scopes: list[dict] | None = None,
+        runtime_manager: Any = None,
     ) -> None:
         """Route a Discord !pm invocation through acquisition, preparation, and batch execution."""
+        explicit_target: str | None = None
+        if prev_draft is not None:
+            effective_content = ctx.message.content
+            if guild_state is not None:
+                target_ledger = guild_state.get_ledger(prev_draft.ledger_id)
+                if target_ledger is None:
+                    await ctx.reply(B("Selected group no longer exists."))
+                    return
+            else:
+                target_ledger = (
+                    default_ledger if default_ledger is not None else self.ledger
+                )
+        else:
+            explicit_target, stripped_content, flag_err = extract_group_flag(
+                ctx.message.content
+            )
+            if flag_err is not None:
+                await ctx.reply(B(flag_err))
+                return
+            effective_content = stripped_content
+
+            if guild_state is not None:
+                if explicit_target is not None:
+                    resolved_ledger, resolve_err, _ = guild_state.resolve_target_ledger(
+                        ctx.channel.id,
+                        ctx.author.id,
+                        explicit_target=explicit_target,
+                    )
+                    if resolve_err is not None or resolved_ledger is None:
+                        await ctx.reply(
+                            B(resolve_err or "Target ledger could not be resolved.")
+                        )
+                        return
+                    target_ledger = resolved_ledger
+                elif default_ledger is not None:
+                    target_ledger = default_ledger
+                else:
+                    resolved_ledger, resolve_err, _ = guild_state.resolve_target_ledger(
+                        ctx.channel.id,
+                        ctx.author.id,
+                    )
+                    if resolve_err is not None or resolved_ledger is None:
+                        await ctx.reply(
+                            B(resolve_err or "Target ledger could not be resolved.")
+                        )
+                        return
+                    target_ledger = resolved_ledger
+            else:
+                target_ledger = (
+                    default_ledger if default_ledger is not None else self.ledger
+                )
+
         attachments = getattr(ctx.message, "attachments", None)
         image_att = (
             None if prev_draft is not None else find_first_image_attachment(attachments)
         )
         kind = classify(
-            ctx.message.content,
+            effective_content,
             has_image=(image_att is not None),
             prev_draft=prev_draft,
         )
 
         if kind == "image":
-            title_hint = extract_title_hint(ctx.message.content)
+            title_hint = extract_title_hint(effective_content)
             starter = receipt_starter
             if starter is None:
                 from payment.payment_logic import start_receipt_image_flow
 
                 starter = start_receipt_image_flow
-            await starter(ctx, image_att, title_hint)
+            starter_kwargs = _filter_supported_kwargs(
+                starter,
+                {
+                    "guild_state": guild_state,
+                    "default_ledger": target_ledger,
+                    "explicit_target": explicit_target,
+                },
+            )
+            await starter(ctx, image_att, title_hint, **starter_kwargs)
             return
 
-        source = (
-            TextSource(self.ledger)
-            if kind == "text"
-            else UISource(self.ledger, input_view_cls=self.input_view_cls)
+        user_discord_map = (
+            dict(guild_state.users) if guild_state is not None else None
         )
-        result = await source.acquire(ctx, prev_draft=prev_draft)
+        scopes = available_scopes
+        if scopes is None and guild_state is not None:
+            scopes = guild_state.build_scopes_for_discord_user(ctx.author.id)
+
+        if kind == "text":
+            source = TextSource(
+                target_ledger,
+                base_currency=getattr(target_ledger, "base_currency", UNIFIED_CURRENCY),
+            )
+            result = await source.acquire(
+                ctx, prev_draft=prev_draft, content_override=effective_content
+            )
+        else:
+            source = UISource(
+                target_ledger,
+                input_view_cls=self.input_view_cls,
+                user_discord_map=user_discord_map,
+                scopes=scopes,
+            )
+            result = await source.acquire(ctx, prev_draft=prev_draft)
 
         if result.cancelled:
             await ctx.reply(B("Process cancelled!"))
@@ -571,17 +790,122 @@ class PaymentPipeline:
                 B("Some lines could not be parsed:\n" + "\n".join(result.errors))
             )
 
+        # Re-validate target ledger after interactive UI (handles Row-4 switch and concurrent edits).
+        chosen_ledger_id = result.drafts[0].ledger_id
+        current_ledger_id = getattr(target_ledger, "ledger_id", "main")
+        if guild_state is not None and (
+            kind == "ui" or chosen_ledger_id != current_ledger_id
+        ):
+            live_ledger = guild_state.get_ledger(chosen_ledger_id)
+            if live_ledger is None:
+                await ctx.reply(B("Selected group no longer exists."))
+                return
+            if not live_ledger.is_main:
+                caller_name = guild_state.get_username_by_discord_id(ctx.author.id)
+                if caller_name is None or not live_ledger.has_member(caller_name):
+                    await ctx.reply(
+                        B(f"You are not a member of group '{live_ledger.name}'.")
+                    )
+                    return
+            for draft in result.drafts:
+                involved = [*draft.ppl_to_pay.split(","), draft.ppl_get_paid]
+                invalid_members = [
+                    u for u in involved if not live_ledger.has_member(u)
+                ]
+                if invalid_members:
+                    await ctx.reply(
+                        B(
+                            f"Selected user(s) {', '.join(invalid_members)} are not members of "
+                            f"'{live_ledger.name}'."
+                        )
+                    )
+                    return
+            target_ledger = live_ledger
+
+        exec_pipeline = (
+            self
+            if target_ledger is self.ledger
+            else PaymentPipeline(
+                target_ledger,
+                self.log_store,
+                exchange_fn=self.exchange_fn,
+                undo_view_cls=self.undo_view_cls,
+                input_view_cls=self.input_view_cls,
+                task_tracker=self._task_tracker,
+                build_reason_text=self.build_reason_text,
+                build_currency_text=self.build_currency_text,
+            )
+        )
+
+        target_ledger_id = getattr(target_ledger, "ledger_id", "main")
+        target_ledger_name = getattr(target_ledger, "name", "server")
+        target_is_main = getattr(target_ledger, "is_main", target_ledger_id == "main")
+        target_base_currency = getattr(target_ledger, "base_currency", UNIFIED_CURRENCY)
+        target_guild_id = (
+            guild_state.guild_id
+            if guild_state is not None
+            else getattr(target_ledger, "guild_id", None)
+        )
+
+        if guild_state is not None:
+            scope = guild_state.make_scope(target_ledger_id)
+            if scope is not None:
+                log_channel_id = scope.log_channel_id
+                main_payment_channel_id = scope.main_payment_channel_id
+                group_payment_channel_ids = scope.group_payment_channel_ids
+                meta_user_map = scope.user_discord_map
+            else:
+                log_channel_id = guild_state.get_log_channel_id(target_ledger_id)
+                main_payment_channel_id = (
+                    guild_state.main_ledger.payment_channel_id
+                    if guild_state.main_ledger is not None
+                    else None
+                )
+                group_payment_channel_ids = tuple(
+                    dict.fromkeys(
+                        g.payment_channel_id
+                        for g in guild_state.groups.values()
+                        if g.payment_channel_id is not None
+                    )
+                )
+                meta_user_map = dict(guild_state.users)
+        else:
+            log_channel_id = getattr(target_ledger, "log_channel_id", None)
+            main_payment_channel_id = getattr(target_ledger, "payment_channel_id", None)
+            group_payment_channel_ids = ()
+            meta_user_map = None
+
         response_msg = await ctx.reply(B("Processing payment... Please wait."))
         msg_time = ctx.message.created_at.astimezone(TIMEZONE)
-        prepared = await self.prepare_drafts(result.drafts, author_name=str(ctx.author))
+        prepared = await exec_pipeline.prepare_drafts(
+            result.drafts,
+            author_name=str(ctx.author),
+            base_currency=target_base_currency,
+            ledger_name=target_ledger_name,
+            is_main=target_is_main,
+        )
         meta = BatchMetadata(
             author_id=ctx.author.id,
             author_name=ctx.author.name,
-            channel_label=channel_to_text(ctx.channel),
+            channel_label=channel_to_text(
+                ctx.channel,
+                main_payment_channel_id=main_payment_channel_id,
+                group_payment_channel_ids=group_payment_channel_ids,
+            ),
             command_text=ctx.message.content,
             timestamp=msg_time,
             source_message_id=ctx.message.id,
             allows_edit=result.allows_edit,
+            guild_id=target_guild_id,
+            ledger_id=target_ledger_id,
+            ledger_name=target_ledger_name,
+            is_main=target_is_main,
+            base_currency=target_base_currency,
+            log_channel_id=log_channel_id,
+            channel_id=getattr(ctx.channel, "id", None),
+            user_discord_map=meta_user_map,
+            main_payment_channel_id=main_payment_channel_id,
+            group_payment_channel_ids=group_payment_channel_ids,
         )
 
         async def _handle_edit(draft: PaymentDraft | None) -> None:
@@ -590,12 +914,22 @@ class PaymentPipeline:
                 ctx,
                 prev_draft=draft,
                 receipt_starter=receipt_starter,
+                guild_state=guild_state,
+                default_ledger=target_ledger,
+                available_scopes=available_scopes,
+                runtime_manager=runtime_manager,
             )
 
         async def _handle_warnings(warnings: list[str]) -> None:
             await ctx.reply(B(f"⚠️ {' '.join(warnings)}"))
 
-        await self.execute_batch(
+        undo_validator = (
+            runtime_manager.validate_undo_target
+            if runtime_manager is not None
+            else None
+        )
+
+        await exec_pipeline.execute_batch(
             prepared,
             meta,
             bot=bot,
@@ -603,4 +937,5 @@ class PaymentPipeline:
             wait_for_undo=True,
             on_edit=_handle_edit,
             on_warnings=_handle_warnings,
+            undo_validator=undo_validator,
         )
