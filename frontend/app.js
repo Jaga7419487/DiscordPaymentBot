@@ -95,6 +95,10 @@ const state = {
   rowRefs: new Map(),
 };
 
+const DOUBLE_TAP_DELAY_MS = 280;
+const DOUBLE_TAP_MAX_DIST_PX = 28;
+const TAP_MOVE_THRESHOLD_PX = 10;
+
 const viewer = {
   scale: 1,
   tx: 0,
@@ -111,6 +115,9 @@ const viewer = {
   pinchStartMidX: 0,
   pinchStartMidY: 0,
   lastTapTime: 0,
+  lastTapX: 0,
+  lastTapY: 0,
+  tapCandidate: null,
 };
 
 function createItemRow({ name = "", price = null, owners = [] } = {}) {
@@ -299,18 +306,12 @@ function initViewerControls() {
     viewer.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
 
     if (viewer.pointers.size === 1) {
-      const now = Date.now();
-      if (now - viewer.lastTapTime < 280) {
-        viewer.lastTapTime = 0;
-        if (viewer.scale > 1.2) {
-          resetViewer();
-        } else {
-          zoomByFactor(2.25, event.clientX, event.clientY);
-        }
-        return;
-      }
-      viewer.lastTapTime = now;
-
+      viewer.tapCandidate = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        moved: false,
+      };
       viewer.dragStartX = event.clientX;
       viewer.dragStartY = event.clientY;
       viewer.dragOrigTx = viewer.tx;
@@ -319,6 +320,8 @@ function initViewerControls() {
         dom.receiptCanvas.classList.add("is-dragging");
       }
     } else if (viewer.pointers.size === 2) {
+      viewer.tapCandidate = null;
+      viewer.lastTapTime = 0;
       dom.receiptCanvas.classList.remove("is-dragging");
       const { dist, midX, midY } = getTwoPointerMetrics();
       viewer.pinchStartDist = Math.max(dist, 1);
@@ -327,6 +330,9 @@ function initViewerControls() {
       viewer.pinchStartTy = viewer.ty;
       viewer.pinchStartMidX = midX;
       viewer.pinchStartMidY = midY;
+    } else {
+      viewer.tapCandidate = null;
+      viewer.lastTapTime = 0;
     }
   });
 
@@ -335,6 +341,20 @@ function initViewerControls() {
       return;
     }
     viewer.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+    if (
+      viewer.tapCandidate &&
+      viewer.tapCandidate.pointerId === event.pointerId &&
+      !viewer.tapCandidate.moved
+    ) {
+      const movedDist = Math.hypot(
+        event.clientX - viewer.tapCandidate.startX,
+        event.clientY - viewer.tapCandidate.startY
+      );
+      if (movedDist > TAP_MOVE_THRESHOLD_PX) {
+        viewer.tapCandidate.moved = true;
+      }
+    }
 
     if (viewer.pointers.size === 1 && viewer.scale > 1) {
       viewer.tx = viewer.dragOrigTx + (event.clientX - viewer.dragStartX);
@@ -362,6 +382,9 @@ function initViewerControls() {
   });
 
   const handlePointerEnd = (event) => {
+    const isCancel = event.type === "pointercancel";
+    const candidate = viewer.tapCandidate;
+
     viewer.pointers.delete(event.pointerId);
     dom.receiptCanvas.classList.remove("is-dragging");
 
@@ -371,6 +394,43 @@ function initViewerControls() {
       viewer.dragStartY = remaining.y;
       viewer.dragOrigTx = viewer.tx;
       viewer.dragOrigTy = viewer.ty;
+      viewer.tapCandidate = null;
+      return;
+    }
+
+    if (viewer.pointers.size === 0) {
+      viewer.tapCandidate = null;
+      if (isCancel || !candidate || candidate.pointerId !== event.pointerId) {
+        viewer.lastTapTime = 0;
+        return;
+      }
+
+      if (candidate.moved) {
+        viewer.lastTapTime = 0;
+        return;
+      }
+
+      const now = Date.now();
+      const tapDist = Math.hypot(
+        event.clientX - viewer.lastTapX,
+        event.clientY - viewer.lastTapY
+      );
+      if (
+        viewer.lastTapTime > 0 &&
+        now - viewer.lastTapTime < DOUBLE_TAP_DELAY_MS &&
+        tapDist <= DOUBLE_TAP_MAX_DIST_PX
+      ) {
+        viewer.lastTapTime = 0;
+        if (viewer.scale > 1.2) {
+          resetViewer();
+        } else {
+          zoomByFactor(2.25, event.clientX, event.clientY);
+        }
+      } else {
+        viewer.lastTapTime = now;
+        viewer.lastTapX = event.clientX;
+        viewer.lastTapY = event.clientY;
+      }
     }
   };
 
@@ -401,6 +461,9 @@ function initViewerControls() {
 function setReceiptPreset(preset) {
   state.preset = preset;
   dom.workspace.dataset.preset = preset;
+  if (preset === "full" && state.drawerOpen) {
+    setDrawerOpen(false);
+  }
   for (const btn of dom.presetButtons) {
     const active = btn.dataset.presetBtn === preset;
     btn.classList.toggle("is-active", active);
@@ -1067,7 +1130,7 @@ function recomputeAndRenderSummary() {
         : "HKD";
 
   dom.desktopBreakdownMeta.textContent =
-    split.debtors.length > 0
+    split.debtors.length > 0 && state.payer
       ? `${split.debtors.length} owe ${state.payer} · ${state.currency} ${formatMoney(split.totalOwed)}`
       : fxHint;
 
@@ -1343,7 +1406,11 @@ function initFormControls() {
     if (window.matchMedia("(min-width: 900px)").matches) {
       return;
     }
-    setDrawerOpen(!state.drawerOpen);
+    const nextOpen = !state.drawerOpen;
+    if (nextOpen && state.preset === "full") {
+      setReceiptPreset("split");
+    }
+    setDrawerOpen(nextOpen);
   });
 
   dom.submitBtn.addEventListener("click", handleSubmit);
