@@ -1,3 +1,4 @@
+import os
 import queue
 import threading
 from datetime import datetime
@@ -8,6 +9,7 @@ import requests
 
 import firebase_manager
 from constants import (
+    APP_PUBLIC_URL,
     EXCHANGE_RATE_ROUND_OFF_DP,
     LOG_CHANNEL_ID,
     LOG_SHOW_NUMBER,
@@ -19,6 +21,13 @@ from constants import (
     USER_MAPPING,
 )
 from payment.payment_ui import InputView, UndoView, amt_parser, is_valid_amount
+from session_service import (
+    create_receipt_session,
+    default_event_bus,
+    get_default_store,
+    process_receipt_session,
+    track_background_task,
+)
 from utils import B, I, channel_to_text, get_mapped_name
 
 payment_records = firebase_manager.fetch_payment_list()
@@ -615,6 +624,80 @@ def parse_payment(message: discord.Message, parsed: dict, msg_time: datetime) ->
     )
 
 
+IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+)
+
+
+def find_first_image_attachment(attachments) -> object | None:
+    """Return the first image attachment based on MIME content type or file extension."""
+    if not attachments:
+        return None
+    for attachment in attachments:
+        content_type = getattr(attachment, "content_type", None)
+        if isinstance(content_type, str) and content_type.strip():
+            normalized_ct = content_type.split(";", 1)[0].strip().lower()
+            if normalized_ct.startswith("image/"):
+                return attachment
+            if normalized_ct != "application/octet-stream":
+                continue
+        filename = getattr(attachment, "filename", None) or ""
+        _, ext = os.path.splitext(filename.strip().lower())
+        if ext in IMAGE_EXTENSIONS:
+            return attachment
+    return None
+
+
+async def start_receipt_image_flow(message, attachment, title_hint: str) -> None:
+    """Create a receipt splitting session, reply with its web URL, and schedule extraction."""
+    public_url = (APP_PUBLIC_URL or "").strip().rstrip("/")
+    if not public_url:
+        await message.reply(
+            B("Receipt image splitting is not configured: APP_PUBLIC_URL is not set.")
+        )
+        return
+
+    mapped_name = get_mapped_name(message.author.id)
+    default_payer = mapped_name if mapped_name in user_list else None
+
+    discord_info = {
+        "userId": str(message.author.id),
+        "userName": message.author.name,
+        "channelId": str(message.channel.id),
+        "messageId": str(message.message.id),
+    }
+
+    store = get_default_store()
+    doc = await create_receipt_session(
+        store,
+        default_event_bus,
+        discord_info=discord_info,
+        image_url=attachment.url,
+        users=list(user_list),
+        default_payer=default_payer,
+        title_hint=title_hint,
+    )
+    session_id = doc["sessionId"]
+    session_url = f"{public_url}/session/{session_id}"
+
+    await message.reply(
+        f"🧾 Receipt received! Open this link to review and split:\n"
+        f"{session_url}\n"
+        f"-# This link expires in 2 hours."
+    )
+
+    track_background_task(
+        process_receipt_session(
+            session_id=session_id,
+            image_url=attachment.url,
+            attachment_content_type=getattr(attachment, "content_type", None),
+            title_hint=title_hint,
+            store=store,
+            event_bus=default_event_bus,
+        )
+    )
+
+
 async def payment_system(bot, message, prev_input=None) -> None:
     """
     Process a payment command and update the payment records.
@@ -678,6 +761,19 @@ async def payment_system(bot, message, prev_input=None) -> None:
     # Multi-line detection: split by newlines, process each line as a separate record
     raw_lines = message.message.content.split("\n")
     is_multi_line = len(raw_lines) > 1 and cmd_input and prev_input is None
+    if (
+        prev_input is None
+        and not cmd_input
+        and not is_multi_line
+        and (image_att := find_first_image_attachment(message.message.attachments))
+    ):
+        title_hint = (
+            message.message.content.split(maxsplit=1)[1].strip()
+            if len(msg) > 1
+            else ""
+        )
+        await start_receipt_image_flow(message, image_att, title_hint)
+        return
     if is_multi_line:
         await handle_multi_line_payment(message, raw_lines, log_channel)
         return
