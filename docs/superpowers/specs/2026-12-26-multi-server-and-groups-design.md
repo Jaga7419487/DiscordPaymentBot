@@ -1,7 +1,7 @@
 # Multi-Server Support & Custom Groups — Design Spec
 
 **Date:** 2026-12-26
-**Status:** Draft (Pending User Approval)
+**Status:** Approved
 **Builds on:** [2026-12-26-payment-refactor-design.md](2026-12-26-payment-refactor-design.md) (unified `PaymentPipeline`, lazy `FirebaseManager`, `PaymentLedger`)
 
 ---
