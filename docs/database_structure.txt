@@ -1,57 +1,111 @@
-users (collection)
-├── username (document)
-│   ├── balance: <number>
-│   ├── lastUpdated: <timestamp>
+guilds (collection)
+└── {guildId} (document, doc ID = str(guild.id))
+    ├── active: <bool>
+    ├── setupComplete: <bool>
+    ├── createdAt: <timestamp>
+    ├── updatedAt: <timestamp>
+    │
+    ├── users (subcollection)
+    │   └── {username} (document, lowercase ^[a-z0-9_-]{1,32}$)
+    │       ├── discordId: <str | null>          # unique per guild when non-null
+    │       ├── createdAt: <timestamp>
+    │       └── updatedAt: <timestamp>
+    │
+    ├── ledgers (subcollection)
+    │   ├── main (document, isMain = true)
+    │   │   ├── name: "server"
+    │   │   ├── isMain: true
+    │   │   ├── baseCurrency: <str>              # e.g. "HKD"
+    │   │   ├── paymentChannelId: <int>
+    │   │   ├── logChannelId: <int>
+    │   │   ├── balances: <map<str, float>>      # {username: balance}
+    │   │   ├── createdAt: <timestamp>
+    │   │   └── updatedAt: <timestamp>
+    │   │
+    │   └── {groupId} (document, doc ID = uuid4 string, isMain = false)
+    │       ├── name: <str>                      # unique lowercase per guild
+    │       ├── isMain: false
+    │       ├── baseCurrency: <str>              # defaults to main.baseCurrency
+    │       ├── paymentChannelId: <int | null>   # optional extra allowed !pm channel
+    │       ├── logChannelId: <int | null>       # optional override; else main.logChannelId
+    │       ├── balances: <map<str, float>>      # {member_username: balance}
+    │       ├── createdBy: <str | null>          # creator bot username
+    │       ├── createdAt: <timestamp>
+    │       └── updatedAt: <timestamp>
+    │
+    └── logs (subcollection)
+        └── {logId} (document)
+            ├── type: <payment | read | manage | others>
+            ├── timestamp: <timestamp>
+            ├── channel: <payment | private | others | unknown>
+            ├── channelId: <int>
+            ├── ledgerId: <str>                  # "main" or {groupId}
+            ├── ledgerName: <str>                # snapshot at write time ("server" or group name)
+            ├── enteredBy: <str>
+            ├── command: <str>
+            ├── payers (payment): <str>
+            ├── operation (payment): <owe | pay back>
+            ├── payees (payment): <str>
+            ├── amount (payment): <float>        # converted to ledger baseCurrency
+            ├── currency (payment): <str>        # ledger baseCurrency at write time
+            ├── reason (payment): <str>
+            ├── cancelled (payment): <bool>
+            ├── cancelledRecord (manage/undo, optional): <str>
+            ├── sessionId (payment, optional): <uuid str>
+            └── source_message_id (payment, optional): <int>
 
-logs (collection)
-├── logId (document)
-│   ├── type: <payment | read | manage | encrypt>
-│   ├── timestamp: <timestamp>
-│   ├── channel: <payment | private | others>
-│   ├── enteredBy: <username>
-│   ├── command: <command string>
-│   ├── payers (payment): <username>
-│   ├── operation (payment): <owe | payback>
-│   ├── payees (payment): <username>
-│   ├── amount (payment): <number>
-│   ├── reason (payment): <string>
-│   ├── cancelled (payment): <boolean>
-│   ├── sessionId (payment, optional): <uuid string>
-│   ├── source_message_id (payment, optional): <integer>
+sessions (top-level collection — keeps /session/{sessionId} URLs direct)
+└── {sessionId} (document)
+    ├── sessionId: <uuid str>
+    ├── guildId: <str>
+    ├── defaultLedgerId: <str>                   # "main" or {groupId}
+    ├── scopes: <list<map>>
+    │   └── {
+    │         ledgerId: <str>,
+    │         name: <str>,                       # "server" or group name
+    │         isMain: <bool>,
+    │         baseCurrency: <str>,
+    │         users: <list<str>>,
+    │         defaultPayer: <str | null>
+    │       }
+    ├── status: <PROCESSING | READY | ERROR | SUBMITTING | SUBMITTED>
+    ├── createdAt: <timestamp>
+    ├── expiresAt: <timestamp>
+    ├── discordInfo: <map> {userId, userName, channelId, messageId}  # stringified IDs
+    ├── imageUrl: <str>
+    ├── users: <list<str>>                       # matches default scope
+    ├── defaultPayer: <str | null>               # matches default scope
+    ├── titleHint: <str>
+    ├── payload: <map | null> {title, currency, serviceChargeDetected, items: [{id, name, price}]}
+    ├── llmMeta: <map | null> {provider, model, reasoningEffort, latencyMs}
+    ├── error: <str | null>
+    ├── submittedAt: <timestamp | null>
+    ├── submittedResult: <map | null> {
+    │     ledgerId, ledgerName, baseCurrency,
+    │     payer, title, currency, serviceCharge, exchangeRate,
+    │     records: [{debtor, amount}]
+    │   }
+    └── warning (optional): <str>
 
-bots (collection)
-├── id (document)
-│   ├── startTime: <timestamp>
+bot (top-level collection)
+└── {id} (document)
+    └── startTime: <timestamp>
 
-bookkeeping (collection)
-├── id (document)
-│   ├── timestamp: <timestamp>
-│   ├── username: <username>
-│   ├── type: <expense | income>
-│   ├── category: <any>
-│   ├── name: <string>
-│   ├── amount: <number>
+bookkeeping (top-level collection)
+└── {id} (document)
+    ├── timestamp: <timestamp>
+    ├── username: <username>
+    ├── type: <expense | income>
+    ├── category: <any>
+    ├── name: <string>
+    └── amount: <number>
 
-sessions (collection)
-├── sessionId (document)
-│   ├── sessionId: <uuid string>
-│   ├── status: <PROCESSING | READY | ERROR | SUBMITTING | SUBMITTED>
-│   ├── createdAt: <timestamp>
-│   ├── expiresAt: <timestamp>
-│   ├── discordInfo: <map> {userId, userName, channelId, messageId}
-│   ├── imageUrl: <string>
-│   ├── users: <list<string>>
-│   ├── defaultPayer: <string | null>
-│   ├── titleHint: <string>
-│   ├── payload: <map | null> {title, currency, serviceChargeDetected, items: [{id, name, price}]}
-│   ├── llmMeta: <map | null> {provider, model, reasoningEffort, latencyMs}
-│   ├── error: <string | null>
-│   ├── submittedAt: <timestamp | null>
-│   ├── submittedResult: <map | null> {payer, title, currency, serviceCharge, exchangeRate, records: [{debtor, amount}]}
-│   ├── warning (optional): <string>
+Composite Indexes (defined in firestore.indexes.json)
+- collectionGroup "logs" (COLLECTION scope): (ledgerId ASC, type ASC, timestamp DESC)
+- collectionGroup "logs" (COLLECTION scope): (ledgerId ASC, timestamp DESC)
 
-type
+Log Types (guilds/{guildId}/logs.type)
 - payment: !pm
-- read: !info, !list, !help, !log, !showbackup, !status
-- manage: !create, !delete, !backup, !switch, undo
-- others: !encrypt, !decrypt
+- read: !info, !status, !list, !history, !currencies, !users, !groups, !group info
+- manage: !setup/!config, !switch, !create, !delete, !link, !unlink, !group create/edit/add/remove/rename/currency/channel/leave/delete, undo
+- others: !encrypt/!enc, !decrypt/!dec, !log, !emoji
