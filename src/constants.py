@@ -225,18 +225,6 @@ SUPPORTED_CURRENCY = {
     "ZMW": "Zambian Kwacha",
     "ZWL": "Zimbabwean Dollar",
 }
-USER_MAPPING = {  # for mentioning
-    "jaga": "635760265975169044",
-    "larry": "641546398764105759",
-    "741": "688994217745580067",
-    "sdr": "616617935204777985",
-    "tom": "707067744851329077",
-    "hjl": "410441332012613634",
-    "ryan": "619092133936365570",
-    "6uo": "597352233490841601",
-    "inevitable": "695475297675640882",
-    "andes": "621959791698247680",
-}
 
 # digits
 ROUND_OFF_DP = 3
