@@ -1014,10 +1014,10 @@ class GuildRuntimeManager:
             if ledger is None:
                 return None
 
+            version_before = ledger.mutation_version
             if not self.sync_worker.flush(timeout=_FLUSH_TIMEOUT_SECONDS):
                 return None
 
-            version_before = ledger.mutation_version
             doc = self._get_repo().get_guild_ledger(gid, ledger_id)
             if not isinstance(doc, Mapping):
                 return None

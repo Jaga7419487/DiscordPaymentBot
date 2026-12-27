@@ -1096,7 +1096,27 @@ def test_refetch_ledger_flushes_worker_and_skips_stale_overwrite_on_concurrent_t
     assert result is None
     assert state2.main_ledger.records == {"jaga": 75.0, "larry": -75.0, "tom": 0.0}
 
-    # 3. Flush timeout returns None without calling get_guild_ledger
+    # 3. If a concurrent apply_transfer runs DURING sync_worker.flush() (enqueued behind the flush sentinel,
+    # so Firestore still holds stale pre-transfer balances when flush returns), refetch_ledger MUST skip
+    # overwriting in-memory balances and return None
+    repo3 = FakeGuildRepo()
+    worker3 = RecordingSyncWorker(repo3)
+    mgr3 = GuildRuntimeManager(repo3, sync_worker=worker3)
+    state3 = _setup_standard_guild(repo3, mgr3)
+    orig_flush3 = worker3.flush
+
+    def flush_with_concurrent_transfer(timeout=None):
+        # Simulate a transfer occurring while flush() is waiting on an earlier write;
+        # the new write has NOT yet reached Firestore when flush() returns.
+        state3.main_ledger.apply_transfer("larry", "jaga", 90.0, TS)
+        return orig_flush3(timeout=timeout)
+
+    worker3.flush = flush_with_concurrent_transfer  # type: ignore[method-assign]
+    result3 = mgr3.refetch_ledger("100", "main")
+    assert result3 is None
+    assert state3.main_ledger.records == {"jaga": 90.0, "larry": -90.0, "tom": 0.0}
+
+    # 4. Flush timeout returns None without calling get_guild_ledger
     worker2.flush_result = False
     assert mgr2.refetch_ledger("100", "main") is None
 
