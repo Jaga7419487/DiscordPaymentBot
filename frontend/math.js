@@ -214,3 +214,59 @@ export function computeClientSplit({
     errors,
   };
 }
+
+/**
+ * Apply a scope (ledger/group) switch: update active ledgerId, users, and
+ * unifiedCurrency; keep currentPayer if still a member (otherwise fall back to
+ * scope.defaultPayer if valid, or ""); and prune non-members from every item's
+ * owners array without mutating input items.
+ */
+export function applyScopeChange({
+  scope,
+  currentPayer = "",
+  items = [],
+} = {}) {
+  const safeScope = scope && typeof scope === "object" ? scope : {};
+  const ledgerId =
+    typeof safeScope.ledgerId === "string" && safeScope.ledgerId.trim()
+      ? safeScope.ledgerId.trim()
+      : "main";
+  const users = Array.isArray(safeScope.users) ? [...safeScope.users] : [];
+  const userSet = new Set(users);
+  const rawCurrency =
+    typeof safeScope.baseCurrency === "string"
+      ? safeScope.baseCurrency.trim().toUpperCase()
+      : "";
+  const unifiedCurrency = rawCurrency || "HKD";
+
+  let payer = "";
+  if (typeof currentPayer === "string" && userSet.has(currentPayer)) {
+    payer = currentPayer;
+  } else if (
+    typeof safeScope.defaultPayer === "string" &&
+    userSet.has(safeScope.defaultPayer)
+  ) {
+    payer = safeScope.defaultPayer;
+  }
+
+  const nextItems = Array.isArray(items)
+    ? items.map((item) => {
+        const owners = Array.isArray(item?.owners)
+          ? item.owners.filter((owner) => userSet.has(owner))
+          : [];
+        return {
+          ...item,
+          owners,
+        };
+      })
+    : [];
+
+  return {
+    ledgerId,
+    users,
+    unifiedCurrency,
+    payer,
+    items: nextItems,
+  };
+}
+

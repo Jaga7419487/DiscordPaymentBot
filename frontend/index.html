@@ -200,7 +200,9 @@
 
                 <div class="submitted-breakdown">
                   <div class="section-header">
-                    <h2 class="section-title">Recorded amounts (HKD)</h2>
+                    <h2 id="submitted-records-title" class="section-title">
+                      Recorded amounts
+                    </h2>
                     <span id="submitted-total" class="section-count"></span>
                   </div>
                   <div id="submitted-records" class="breakdown-list"></div>
@@ -261,6 +263,20 @@
 
               <!-- Receipt Metadata Card -->
               <section class="card meta-card" aria-label="Receipt details">
+                <label
+                  id="scope-field"
+                  class="field-group field-scope"
+                  for="scope-select"
+                  hidden
+                >
+                  <span class="field-label">Group</span>
+                  <select
+                    id="scope-select"
+                    name="ledgerId"
+                    class="select-input"
+                  ></select>
+                </label>
+
                 <div class="field-group">
                   <span class="field-label">Paid by</span>
                   <div
@@ -312,7 +328,8 @@
 
                 <p id="fx-note" class="fx-note" hidden>
                   Preview shown in <strong id="fx-currency-code"></strong> —
-                  converted to HKD using live rates on submit.
+                  converted to <strong id="fx-target-currency"></strong> using
+                  live rates on submit.
                 </p>
               </section>
 

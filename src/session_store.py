@@ -163,11 +163,14 @@ class SessionStore:
         users: list[str],
         default_payer: str | None,
         title_hint: str,
+        guild_id: str | None = None,
+        default_ledger_id: str | None = None,
+        scopes: list[dict] | None = None,
     ) -> dict:
         self._validate_session_id(session_id, for_create=True)
         now = self._now()
         expires_at = now + timedelta(seconds=self.ttl_seconds)
-        doc = {
+        doc: dict[str, Any] = {
             "sessionId": session_id,
             "status": "PROCESSING",
             "createdAt": now,
@@ -183,6 +186,12 @@ class SessionStore:
             "submittedAt": None,
             "submittedResult": None,
         }
+        if guild_id is not None:
+            doc["guildId"] = str(guild_id)
+        if default_ledger_id is not None:
+            doc["defaultLedgerId"] = str(default_ledger_id)
+        if scopes is not None:
+            doc["scopes"] = copy.deepcopy(scopes)
         self.collection_ref.document(session_id).set(doc)
         return copy.deepcopy(doc)
 

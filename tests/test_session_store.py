@@ -171,7 +171,64 @@ def test_create_session_sets_expected_schema_and_ttl():
     assert doc["error"] is None
     assert doc["submittedAt"] is None
     assert doc["submittedResult"] is None
+    assert "guildId" not in doc
+    assert "defaultLedgerId" not in doc
+    assert "scopes" not in doc
     assert "sess-1" in collection._docs
+
+
+def test_create_session_persists_optional_guild_and_scopes():
+    store, collection, _ = _make_store()
+    scopes = [
+        {
+            "ledgerId": "main",
+            "name": "server",
+            "isMain": True,
+            "baseCurrency": "HKD",
+            "users": ["jaga", "larry", "741"],
+            "defaultPayer": "jaga",
+        },
+        {
+            "ledgerId": "grp-japan",
+            "name": "japan",
+            "isMain": False,
+            "baseCurrency": "JPY",
+            "users": ["jaga", "larry"],
+            "defaultPayer": "jaga",
+        },
+    ]
+    doc = store.create_session(
+        session_id="sess-scoped",
+        discord_info={
+            "userId": "635760265975169044",
+            "userName": "jaga",
+            "channelId": "878318098896281650",
+            "messageId": "1455212140129685574",
+        },
+        image_url="https://cdn.discordapp.com/attachments/receipt.jpg",
+        users=["jaga", "larry"],
+        default_payer="jaga",
+        title_hint="Ichiran",
+        guild_id="999888777",
+        default_ledger_id="grp-japan",
+        scopes=scopes,
+    )
+
+    # Mutate input to verify deep copy
+    scopes[1]["users"].append("intruder")
+
+    assert doc["guildId"] == "999888777"
+    assert doc["defaultLedgerId"] == "grp-japan"
+    assert len(doc["scopes"]) == 2
+    assert doc["scopes"][1]["ledgerId"] == "grp-japan"
+    assert doc["scopes"][1]["baseCurrency"] == "JPY"
+    assert doc["scopes"][1]["users"] == ["jaga", "larry"]
+
+    stored = collection._docs["sess-scoped"]
+    assert stored["guildId"] == "999888777"
+    assert stored["defaultLedgerId"] == "grp-japan"
+    assert stored["scopes"][1]["users"] == ["jaga", "larry"]
+
 
 
 def test_get_session_missing_and_expired():

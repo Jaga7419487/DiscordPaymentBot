@@ -625,6 +625,17 @@ select:focus-visible {
   font-weight: 600;
 }
 
+.select-input:disabled {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  cursor: not-allowed;
+  opacity: 0.8;
+}
+
+.field-scope .select-input {
+  width: 100%;
+}
+
 .sc-toggle {
   min-height: var(--tap-min);
   min-width: 96px;
