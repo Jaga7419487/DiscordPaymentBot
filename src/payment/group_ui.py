@@ -374,6 +374,14 @@ class _CreateGroupSubmitButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if self.view._submitting or self.view.created or self.view.cancelled:
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.defer()
+                except Exception:
+                    logger.exception("Failed to defer duplicate group create click")
+            return
+
         if not self.view.group_name:
             await interaction.response.send_message(
                 "Please set a group name first using **Name & Currency**.",
@@ -381,55 +389,68 @@ class _CreateGroupSubmitButton(discord.ui.Button):
             )
             return
 
-        now = datetime.now(TIMEZONE)
-        members = list(
-            dict.fromkeys([*self.view.selected_members, self.view.creator_username])
-        )
-        ok, msg, ledger = await asyncio.to_thread(
-            self.view.runtime_manager.create_group,
-            self.view.guild_state.guild_id,
-            creator_username=self.view.creator_username,
-            name=self.view.group_name,
-            members=members,
-            base_currency=self.view.base_currency,
-            payment_channel_id=self.view.payment_channel_id,
-            log_channel_id=self.view.log_channel_id,
-            timestamp=now,
-        )
-        if not ok or ledger is None:
-            await interaction.response.send_message(msg, ephemeral=True)
-            return
+        self.view._submitting = True
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
 
-        self.view.created = True
-        self.view.created_group = ledger
-        self.view.result_message = msg
-        for child in self.view.children:
-            child.disabled = True
-        self.view.update_embed(status_note=msg)
+            now = datetime.now(TIMEZONE)
+            members = list(
+                dict.fromkeys([*self.view.selected_members, self.view.creator_username])
+            )
+            ok, msg, ledger = await asyncio.to_thread(
+                self.view.runtime_manager.create_group,
+                self.view.guild_state.guild_id,
+                creator_username=self.view.creator_username,
+                name=self.view.group_name,
+                members=members,
+                base_currency=self.view.base_currency,
+                payment_channel_id=self.view.payment_channel_id,
+                log_channel_id=self.view.log_channel_id,
+                timestamp=now,
+            )
+            if not ok or ledger is None:
+                try:
+                    await interaction.followup.send(msg, ephemeral=True)
+                except Exception:
+                    logger.exception("Failed to send group create error followup")
+                return
 
-        await interaction.response.defer()
-        if interaction.message is not None:
-            await interaction.message.edit(embed=self.view.embed, view=self.view)
-        self.view.stop()
+            self.view.created = True
+            self.view.created_group = ledger
+            self.view.result_message = msg
+            for child in self.view.children:
+                child.disabled = True
+            self.view.update_embed(status_note=msg)
+            self.view.stop()
 
-        await _write_guild_log_safe(
-            self.view.firebase_mgr,
-            self.view.guild_state,
-            log_type="manage",
-            channel=interaction.channel,
-            entered_by=interaction.user.name,
-            cmd=self.view.command_text,
-            timestamp=now,
-            ledger_id=ledger.ledger_id,
-            ledger_name=ledger.name,
-        )
-        effective_log_ch = self.view.guild_state.get_log_channel_id(ledger.ledger_id)
-        await _send_audit_notice(
-            self.view.bot,
-            effective_log_ch,
-            f"[{ledger.name}] {interaction.user.name} created group '{ledger.name}' "
-            f"({ledger.base_currency}) with members: {', '.join(ledger.users)}.",
-        )
+            target_msg = interaction.message or self.view.message
+            if target_msg is not None:
+                try:
+                    await target_msg.edit(embed=self.view.embed, view=self.view)
+                except Exception:
+                    logger.exception("Failed to edit GroupCreateView message after create")
+
+            await _write_guild_log_safe(
+                self.view.firebase_mgr,
+                self.view.guild_state,
+                log_type="manage",
+                channel=interaction.channel,
+                entered_by=interaction.user.name,
+                cmd=self.view.command_text,
+                timestamp=now,
+                ledger_id=ledger.ledger_id,
+                ledger_name=ledger.name,
+            )
+            effective_log_ch = self.view.guild_state.get_log_channel_id(ledger.ledger_id)
+            await _send_audit_notice(
+                self.view.bot,
+                effective_log_ch,
+                f"[{ledger.name}] {interaction.user.name} created group '{ledger.name}' "
+                f"({ledger.base_currency}) with members: {', '.join(ledger.users)}.",
+            )
+        finally:
+            self.view._submitting = False
 
 
 class _CancelGroupViewButton(discord.ui.Button):
@@ -487,6 +508,7 @@ class GroupCreateView(discord.ui.View):
         self.payment_channel_id: int | None = None
         self.log_channel_id: int | None = None
 
+        self._submitting: bool = False
         self.created: bool = False
         self.cancelled: bool = False
         self.created_group: PaymentLedger | None = None
@@ -609,56 +631,77 @@ class _SaveGroupEditButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        now = datetime.now(TIMEZONE)
-        new_members = (
-            None if self.view.members_overflow else list(self.view.selected_members)
-        )
-        ok, msg = await asyncio.to_thread(
-            self.view.runtime_manager.edit_group,
-            self.view.guild_state.guild_id,
-            self.view.group.ledger_id,
-            new_name=self.view.group_name,
-            new_members=new_members,
-            new_base_currency=self.view.base_currency,
-            payment_channel_id=self.view.payment_channel_id,
-            log_channel_id=self.view.log_channel_id,
-            timestamp=now,
-        )
-        if not ok:
-            await interaction.response.send_message(msg, ephemeral=True)
+        if self.view._submitting or self.view.saved or self.view.cancelled:
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.defer()
+                except Exception:
+                    logger.exception("Failed to defer duplicate group edit click")
             return
 
-        self.view.saved = True
-        self.view.result_message = msg
-        for child in self.view.children:
-            child.disabled = True
-        self.view.update_embed(status_note=msg)
+        self.view._submitting = True
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
 
-        await interaction.response.defer()
-        if interaction.message is not None:
-            await interaction.message.edit(embed=self.view.embed, view=self.view)
-        self.view.stop()
+            now = datetime.now(TIMEZONE)
+            new_members = (
+                None if self.view.members_overflow else list(self.view.selected_members)
+            )
+            ok, msg = await asyncio.to_thread(
+                self.view.runtime_manager.edit_group,
+                self.view.guild_state.guild_id,
+                self.view.group.ledger_id,
+                new_name=self.view.group_name,
+                new_members=new_members,
+                new_base_currency=self.view.base_currency,
+                payment_channel_id=self.view.payment_channel_id,
+                log_channel_id=self.view.log_channel_id,
+                timestamp=now,
+            )
+            if not ok:
+                try:
+                    await interaction.followup.send(msg, ephemeral=True)
+                except Exception:
+                    logger.exception("Failed to send group edit error followup")
+                return
 
-        await _write_guild_log_safe(
-            self.view.firebase_mgr,
-            self.view.guild_state,
-            log_type="manage",
-            channel=interaction.channel,
-            entered_by=interaction.user.name,
-            cmd=self.view.command_text,
-            timestamp=now,
-            ledger_id=self.view.group.ledger_id,
-            ledger_name=self.view.group.name,
-        )
-        effective_log_ch = self.view.guild_state.get_log_channel_id(
-            self.view.group.ledger_id
-        )
-        await _send_audit_notice(
-            self.view.bot,
-            effective_log_ch,
-            f"[{self.view.group.name}] {interaction.user.name} updated group "
-            f"'{self.view.group.name}' ({self.view.group.base_currency}).",
-        )
+            self.view.saved = True
+            self.view.result_message = msg
+            for child in self.view.children:
+                child.disabled = True
+            self.view.update_embed(status_note=msg)
+            self.view.stop()
+
+            target_msg = interaction.message or self.view.message
+            if target_msg is not None:
+                try:
+                    await target_msg.edit(embed=self.view.embed, view=self.view)
+                except Exception:
+                    logger.exception("Failed to edit GroupEditView message after save")
+
+            await _write_guild_log_safe(
+                self.view.firebase_mgr,
+                self.view.guild_state,
+                log_type="manage",
+                channel=interaction.channel,
+                entered_by=interaction.user.name,
+                cmd=self.view.command_text,
+                timestamp=now,
+                ledger_id=self.view.group.ledger_id,
+                ledger_name=self.view.group.name,
+            )
+            effective_log_ch = self.view.guild_state.get_log_channel_id(
+                self.view.group.ledger_id
+            )
+            await _send_audit_notice(
+                self.view.bot,
+                effective_log_ch,
+                f"[{self.view.group.name}] {interaction.user.name} updated group "
+                f"'{self.view.group.name}' ({self.view.group.base_currency}).",
+            )
+        finally:
+            self.view._submitting = False
 
 
 class GroupEditView(discord.ui.View):
@@ -693,6 +736,7 @@ class GroupEditView(discord.ui.View):
         self.payment_channel_id: int | None = group.payment_channel_id
         self.log_channel_id: int | None = group.log_channel_id
 
+        self._submitting: bool = False
         self.saved: bool = False
         self.cancelled: bool = False
         self.result_message: str | None = None

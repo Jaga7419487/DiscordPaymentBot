@@ -209,13 +209,22 @@ class FakeChannel:
 
 
 class FakeMessage:
-    def __init__(self, content: str, *, channel: FakeChannel | None = None) -> None:
+    def __init__(
+        self,
+        content: str,
+        *,
+        channel: FakeChannel | None = None,
+        fail_edit: bool = False,
+    ) -> None:
         self.content = content
         self.channel = channel
         self.created_at = TS
+        self.fail_edit = fail_edit
         self.edits: list[dict[str, Any]] = []
 
     async def edit(self, **kwargs: Any) -> None:
+        if self.fail_edit:
+            raise RuntimeError("Discord message edit failure")
         self.edits.append(kwargs)
 
 
@@ -257,9 +266,18 @@ class FakeContext:
         return FakeMessage(content or "", channel=self.channel)
 
 
-class FakeInteractionResponse:
+class FakeFollowup:
     def __init__(self) -> None:
+        self.messages: list[dict[str, Any]] = []
+
+    async def send(self, content: str | None = None, **kwargs: Any) -> None:
+        self.messages.append({"content": content, **kwargs})
+
+
+class FakeInteractionResponse:
+    def __init__(self, *, on_defer: Any = None) -> None:
         self._done = False
+        self._on_defer = on_defer
         self.messages: list[dict[str, Any]] = []
         self.modals: list[discord.ui.Modal] = []
         self.deferred = False
@@ -274,6 +292,8 @@ class FakeInteractionResponse:
     async def defer(self) -> None:
         self._done = True
         self.deferred = True
+        if self._on_defer is not None:
+            self._on_defer()
 
     async def send_modal(self, modal: discord.ui.Modal) -> None:
         self._done = True
@@ -288,11 +308,13 @@ class FakeInteraction:
         user_name: str = "jaga_discord",
         channel: FakeChannel | None = None,
         message: FakeMessage | None = None,
+        on_defer: Any = None,
     ) -> None:
         self.user = SimpleNamespace(id=user_id, name=user_name, display_name=user_name)
         self.channel = channel or FakeChannel(111)
         self.message = message or FakeMessage("", channel=self.channel)
-        self.response = FakeInteractionResponse()
+        self.response = FakeInteractionResponse(on_defer=on_defer)
+        self.followup = FakeFollowup()
 
 
 def _make_seeded_runtime(
@@ -1196,6 +1218,399 @@ def test_group_edit_view_26_users_preserves_members_on_save() -> None:
             assert set(group.users) == {"u00", "u01", "u02"}
             assert repo.logs[-1]["ledger_id"] == "g-japan"
             assert repo.logs[-1]["ledger_name"] == "hokkaido"
+        finally:
+            runtime.stop_worker()
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Fix Round 1: defer-before-I/O, re-entrancy guard, edit fault isolation, followup retry
+# ---------------------------------------------------------------------------
+
+
+def test_submit_buttons_defer_before_blocking_runtime_calls() -> None:
+    async def run() -> None:
+        repo, runtime = _make_seeded_runtime()
+        try:
+            state = runtime.get_guild("1001")
+            ch_pay = FakeChannel(111)
+            ch_log = FakeChannel(222)
+            guild = FakeGuild(1001, channels={111: ch_pay, 222: ch_log})
+            bot = FakeBot(channels={111: ch_pay, 222: ch_log})
+
+            # 1. SetupView._SaveSetupButton
+            setup_order: list[str] = []
+            orig_save = runtime.save_setup
+
+            def tracked_save(*args: Any, **kwargs: Any) -> Any:
+                setup_order.append("save_setup")
+                return orig_save(*args, **kwargs)
+
+            runtime.save_setup = tracked_save  # type: ignore[method-assign]
+            setup_view = SetupView(100, runtime, repo, state, guild=guild)
+            setup_save_btn = next(
+                c for c in setup_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            await setup_save_btn.callback(
+                FakeInteraction(user_id=100, channel=ch_pay, on_defer=lambda: setup_order.append("defer"))
+            )
+            assert setup_order == ["defer", "save_setup"]
+
+            # 2. GroupCreateView._CreateGroupSubmitButton
+            create_order: list[str] = []
+            orig_create = runtime.create_group
+
+            def tracked_create(*args: Any, **kwargs: Any) -> Any:
+                create_order.append("create_group")
+                return orig_create(*args, **kwargs)
+
+            runtime.create_group = tracked_create  # type: ignore[method-assign]
+            create_view = GroupCreateView(
+                100,
+                "jaga",
+                state,
+                runtime,
+                existing_users=sorted(state.users.keys()),
+                firebase_mgr=repo,
+                bot=bot,
+            )
+            create_view.group_name = "kyoto"
+            create_view.update_embed()
+            create_btn = next(
+                c for c in create_view.children if isinstance(c, discord.ui.Button) and c.label == "Create"
+            )
+            await create_btn.callback(
+                FakeInteraction(user_id=100, channel=ch_pay, on_defer=lambda: create_order.append("defer"))
+            )
+            assert create_order == ["defer", "create_group"]
+
+            # 3. GroupEditView._SaveGroupEditButton
+            group = state.get_group_by_name("kyoto")
+            assert group is not None
+            edit_order: list[str] = []
+            orig_edit = runtime.edit_group
+
+            def tracked_edit(*args: Any, **kwargs: Any) -> Any:
+                edit_order.append("edit_group")
+                return orig_edit(*args, **kwargs)
+
+            runtime.edit_group = tracked_edit  # type: ignore[method-assign]
+            edit_view = GroupEditView(100, group, state, runtime, firebase_mgr=repo, bot=bot)
+            edit_view.group_name = "osaka"
+            edit_save_btn = next(
+                c for c in edit_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            await edit_save_btn.callback(
+                FakeInteraction(user_id=100, channel=ch_pay, on_defer=lambda: edit_order.append("defer"))
+            )
+            assert edit_order == ["defer", "edit_group"]
+        finally:
+            runtime.stop_worker()
+
+    asyncio.run(run())
+
+
+def test_submit_buttons_ignore_reentrant_double_clicks() -> None:
+    async def run() -> None:
+        repo, runtime = _make_seeded_runtime()
+        try:
+            state = runtime.get_guild("1001")
+            ch_pay = FakeChannel(111)
+            ch_log = FakeChannel(222)
+            guild = FakeGuild(1001, channels={111: ch_pay, 222: ch_log})
+            bot = FakeBot(channels={111: ch_pay, 222: ch_log})
+
+            # 1. SetupView Save double-click while in flight
+            setup_entered = threading.Event()
+            setup_release = threading.Event()
+            setup_calls = 0
+            orig_save = runtime.save_setup
+
+            def slow_save(*args: Any, **kwargs: Any) -> Any:
+                nonlocal setup_calls
+                setup_calls += 1
+                setup_entered.set()
+                setup_release.wait(timeout=5.0)
+                return orig_save(*args, **kwargs)
+
+            runtime.save_setup = slow_save  # type: ignore[method-assign]
+            setup_view = SetupView(100, runtime, repo, state, guild=guild)
+            setup_btn = next(
+                c for c in setup_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            t1 = asyncio.create_task(setup_btn.callback(FakeInteraction(user_id=100, channel=ch_pay)))
+            await asyncio.to_thread(setup_entered.wait, 5.0)
+            dup_inter = FakeInteraction(user_id=100, channel=ch_pay)
+            await setup_btn.callback(dup_inter)
+            assert dup_inter.response.deferred is True
+            setup_release.set()
+            await t1
+            assert setup_calls == 1
+            assert setup_view.saved is True
+
+            # 2. GroupCreateView Create double-click while in flight
+            create_entered = threading.Event()
+            create_release = threading.Event()
+            create_calls = 0
+            orig_create = runtime.create_group
+
+            def slow_create(*args: Any, **kwargs: Any) -> Any:
+                nonlocal create_calls
+                create_calls += 1
+                create_entered.set()
+                create_release.wait(timeout=5.0)
+                return orig_create(*args, **kwargs)
+
+            runtime.create_group = slow_create  # type: ignore[method-assign]
+            create_view = GroupCreateView(
+                100,
+                "jaga",
+                state,
+                runtime,
+                existing_users=sorted(state.users.keys()),
+                firebase_mgr=repo,
+                bot=bot,
+            )
+            create_view.group_name = "kyoto"
+            create_view.update_embed()
+            create_btn = next(
+                c for c in create_view.children if isinstance(c, discord.ui.Button) and c.label == "Create"
+            )
+            t2 = asyncio.create_task(create_btn.callback(FakeInteraction(user_id=100, channel=ch_pay)))
+            await asyncio.to_thread(create_entered.wait, 5.0)
+            dup_create = FakeInteraction(user_id=100, channel=ch_pay)
+            await create_btn.callback(dup_create)
+            assert dup_create.response.deferred is True
+            create_release.set()
+            await t2
+            assert create_calls == 1
+            assert create_view.created is True
+
+            # 3. GroupEditView Save double-click while in flight
+            group = state.get_group_by_name("kyoto")
+            assert group is not None
+            edit_entered = threading.Event()
+            edit_release = threading.Event()
+            edit_calls = 0
+            orig_edit = runtime.edit_group
+
+            def slow_edit(*args: Any, **kwargs: Any) -> Any:
+                nonlocal edit_calls
+                edit_calls += 1
+                edit_entered.set()
+                edit_release.wait(timeout=5.0)
+                return orig_edit(*args, **kwargs)
+
+            runtime.edit_group = slow_edit  # type: ignore[method-assign]
+            edit_view = GroupEditView(100, group, state, runtime, firebase_mgr=repo, bot=bot)
+            edit_view.group_name = "osaka"
+            edit_btn = next(
+                c for c in edit_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            t3 = asyncio.create_task(edit_btn.callback(FakeInteraction(user_id=100, channel=ch_pay)))
+            await asyncio.to_thread(edit_entered.wait, 5.0)
+            dup_edit = FakeInteraction(user_id=100, channel=ch_pay)
+            await edit_btn.callback(dup_edit)
+            assert dup_edit.response.deferred is True
+            edit_release.set()
+            await t3
+            assert edit_calls == 1
+            assert edit_view.saved is True
+        finally:
+            runtime.stop_worker()
+
+    asyncio.run(run())
+
+
+def test_submit_buttons_complete_stop_logging_and_audit_when_message_edit_fails() -> None:
+    async def run() -> None:
+        repo, runtime = _make_seeded_runtime()
+        try:
+            state = runtime.get_guild("1001")
+            ch_pay = FakeChannel(111)
+            ch_log = FakeChannel(222)
+            guild = FakeGuild(1001, channels={111: ch_pay, 222: ch_log})
+            bot = FakeBot(channels={111: ch_pay, 222: ch_log})
+
+            # 1. SetupView with failing message.edit
+            setup_view = SetupView(100, runtime, repo, state, guild=guild)
+            setup_btn = next(
+                c for c in setup_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            await setup_btn.callback(
+                FakeInteraction(
+                    user_id=100,
+                    channel=ch_pay,
+                    message=FakeMessage("", channel=ch_pay, fail_edit=True),
+                )
+            )
+            assert setup_view.saved is True
+            assert setup_view.is_finished() is True
+            assert repo.logs[-1]["ledger_id"] == "main"
+            assert repo.logs[-1]["ledger_name"] == "server"
+
+            # 2. GroupCreateView with failing message.edit
+            create_view = GroupCreateView(
+                100,
+                "jaga",
+                state,
+                runtime,
+                existing_users=sorted(state.users.keys()),
+                firebase_mgr=repo,
+                bot=bot,
+            )
+            create_view.group_name = "kyoto"
+            create_view.update_embed()
+            create_btn = next(
+                c for c in create_view.children if isinstance(c, discord.ui.Button) and c.label == "Create"
+            )
+            await create_btn.callback(
+                FakeInteraction(
+                    user_id=100,
+                    channel=ch_pay,
+                    message=FakeMessage("", channel=ch_pay, fail_edit=True),
+                )
+            )
+            group = state.get_group_by_name("kyoto")
+            assert group is not None
+            assert create_view.created is True
+            assert create_view.is_finished() is True
+            assert repo.logs[-1]["ledger_id"] == group.ledger_id
+            assert repo.logs[-1]["ledger_name"] == "kyoto"
+            assert len(ch_log.sent) == 1
+
+            # 3. GroupEditView with failing message.edit
+            edit_view = GroupEditView(100, group, state, runtime, firebase_mgr=repo, bot=bot)
+            edit_view.group_name = "osaka"
+            edit_btn = next(
+                c for c in edit_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            await edit_btn.callback(
+                FakeInteraction(
+                    user_id=100,
+                    channel=ch_pay,
+                    message=FakeMessage("", channel=ch_pay, fail_edit=True),
+                )
+            )
+            assert edit_view.saved is True
+            assert edit_view.is_finished() is True
+            assert group.name == "osaka"
+            assert repo.logs[-1]["ledger_id"] == group.ledger_id
+            assert repo.logs[-1]["ledger_name"] == "osaka"
+            assert len(ch_log.sent) == 2
+        finally:
+            runtime.stop_worker()
+
+    asyncio.run(run())
+
+
+def test_submit_buttons_failure_sends_ephemeral_followup_and_allows_retry() -> None:
+    async def run() -> None:
+        repo, runtime = _make_seeded_runtime(
+            main_balances={"jaga": 50.0, "larry": -50.0, "tom": 0.0, "ryan": 0.0, "outsider": 0.0},
+            groups={
+                "g-japan": {
+                    "name": "japan",
+                    "isMain": False,
+                    "baseCurrency": "JPY",
+                    "paymentChannelId": None,
+                    "logChannelId": None,
+                    "balances": {"jaga": 100.0, "larry": -100.0},
+                    "createdBy": "jaga",
+                    "createdAt": TS,
+                    "updatedAt": TS,
+                }
+            },
+        )
+        try:
+            state = runtime.get_guild("1001")
+            ch_pay = FakeChannel(111)
+            ch_log = FakeChannel(222)
+            guild = FakeGuild(1001, channels={111: ch_pay, 222: ch_log})
+            bot = FakeBot(channels={111: ch_pay, 222: ch_log})
+
+            # 1. SetupView failure (currency change while non-zero balance) -> followup error -> retry succeeds
+            setup_view = SetupView(100, runtime, repo, state, guild=guild)
+            setup_view.base_currency = "USD"
+            setup_btn = next(
+                c for c in setup_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            inter_fail = FakeInteraction(user_id=100, channel=ch_pay)
+            await setup_btn.callback(inter_fail)
+            assert inter_fail.response.deferred is True
+            assert len(inter_fail.followup.messages) == 1
+            assert inter_fail.followup.messages[0].get("ephemeral") is True
+            assert "non-zero" in (inter_fail.followup.messages[0]["content"] or "").lower()
+            assert setup_view._submitting is False
+            assert setup_view.saved is False
+            assert setup_view.is_finished() is False
+
+            # Fix currency back to HKD and retry
+            setup_view.base_currency = "HKD"
+            inter_retry = FakeInteraction(user_id=100, channel=ch_pay)
+            await setup_btn.callback(inter_retry)
+            assert setup_view.saved is True
+            assert setup_view.is_finished() is True
+
+            # 2. GroupCreateView failure (duplicate name "japan") -> followup error -> retry succeeds
+            create_view = GroupCreateView(
+                100,
+                "jaga",
+                state,
+                runtime,
+                existing_users=sorted(state.users.keys()),
+                firebase_mgr=repo,
+                bot=bot,
+            )
+            create_view.group_name = "japan"
+            create_view.update_embed()
+            create_btn = next(
+                c for c in create_view.children if isinstance(c, discord.ui.Button) and c.label == "Create"
+            )
+            inter_create_fail = FakeInteraction(user_id=100, channel=ch_pay)
+            await create_btn.callback(inter_create_fail)
+            assert inter_create_fail.response.deferred is True
+            assert len(inter_create_fail.followup.messages) == 1
+            assert inter_create_fail.followup.messages[0].get("ephemeral") is True
+            assert "already exists" in (inter_create_fail.followup.messages[0]["content"] or "").lower()
+            assert create_view._submitting is False
+            assert create_view.created is False
+            assert create_view.is_finished() is False
+
+            # Change name to "kyoto" and retry
+            create_view.group_name = "kyoto"
+            create_view.update_embed()
+            inter_create_retry = FakeInteraction(user_id=100, channel=ch_pay)
+            await create_btn.callback(inter_create_retry)
+            assert create_view.created is True
+            assert create_view.is_finished() is True
+
+            # 3. GroupEditView failure (remove non-zero member larry) -> followup error -> retry succeeds
+            group = state.get_group_by_name("japan")
+            assert group is not None
+            edit_view = GroupEditView(100, group, state, runtime, firebase_mgr=repo, bot=bot)
+            edit_view.selected_members = ["jaga"]  # tries to remove larry (-100.0)
+            edit_btn = next(
+                c for c in edit_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            inter_edit_fail = FakeInteraction(user_id=100, channel=ch_pay)
+            await edit_btn.callback(inter_edit_fail)
+            assert inter_edit_fail.response.deferred is True
+            assert len(inter_edit_fail.followup.messages) == 1
+            assert inter_edit_fail.followup.messages[0].get("ephemeral") is True
+            assert "non-zero" in (inter_edit_fail.followup.messages[0]["content"] or "").lower()
+            assert edit_view._submitting is False
+            assert edit_view.saved is False
+            assert edit_view.is_finished() is False
+
+            # Restore larry and add tom, then retry
+            edit_view.selected_members = ["jaga", "larry", "tom"]
+            inter_edit_retry = FakeInteraction(user_id=100, channel=ch_pay)
+            await edit_btn.callback(inter_edit_retry)
+            assert edit_view.saved is True
+            assert edit_view.is_finished() is True
+            assert set(group.users) == {"jaga", "larry", "tom"}
         finally:
             runtime.stop_worker()
 

@@ -272,60 +272,81 @@ class _SaveSetupButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if self.view._submitting or self.view.saved or self.view.cancelled:
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.defer()
+                except Exception:
+                    logger.exception("Failed to defer duplicate setup save click")
+            return
+
         if self.view.payment_channel_id is None:
             await interaction.response.send_message(
                 "Please select a Payment channel before saving.", ephemeral=True
             )
             return
 
-        now = datetime.now(TIMEZONE)
-        quick_add = self.view.build_quick_add_users()
-        resolved_log = (
-            self.view.log_channel_id
-            if self.view.log_channel_id is not None
-            else self.view.payment_channel_id
-        )
+        self.view._submitting = True
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
 
-        ok, msg, updated_state = await asyncio.to_thread(
-            self.view.runtime_manager.save_setup,
-            self.view.guild_state.guild_id,
-            payment_channel_id=self.view.payment_channel_id,
-            log_channel_id=resolved_log,
-            base_currency=self.view.base_currency,
-            timestamp=now,
-            initial_users=quick_add or None,
-        )
-        if not ok:
-            await interaction.response.send_message(msg, ephemeral=True)
-            return
+            now = datetime.now(TIMEZONE)
+            quick_add = self.view.build_quick_add_users()
+            resolved_log = (
+                self.view.log_channel_id
+                if self.view.log_channel_id is not None
+                else self.view.payment_channel_id
+            )
 
-        self.view.guild_state = updated_state
-        self.view.saved = True
-        self.view.added_users = dict(quick_add)
-        self.view.result_message = msg
+            ok, msg, updated_state = await asyncio.to_thread(
+                self.view.runtime_manager.save_setup,
+                self.view.guild_state.guild_id,
+                payment_channel_id=self.view.payment_channel_id,
+                log_channel_id=resolved_log,
+                base_currency=self.view.base_currency,
+                timestamp=now,
+                initial_users=quick_add or None,
+            )
+            if not ok:
+                try:
+                    await interaction.followup.send(msg, ephemeral=True)
+                except Exception:
+                    logger.exception("Failed to send setup error followup")
+                return
 
-        for child in self.view.children:
-            child.disabled = True
+            self.view.guild_state = updated_state
+            self.view.saved = True
+            self.view.added_users = dict(quick_add)
+            self.view.result_message = msg
 
-        extra = ""
-        if quick_add:
-            added_list = ", ".join(f"`{u}`" for u in quick_add)
-            extra = f"\nQuick-added user(s): {added_list}"
-        self.view.update_embed(status_note=f"{msg}{extra}")
+            for child in self.view.children:
+                child.disabled = True
 
-        await interaction.response.defer()
-        if interaction.message is not None:
-            await interaction.message.edit(embed=self.view.embed, view=self.view)
-        self.view.stop()
+            extra = ""
+            if quick_add:
+                added_list = ", ".join(f"`{u}`" for u in quick_add)
+                extra = f"\nQuick-added user(s): {added_list}"
+            self.view.update_embed(status_note=f"{msg}{extra}")
+            self.view.stop()
 
-        await _write_setup_guild_log(
-            self.view.firebase_mgr,
-            updated_state,
-            channel=interaction.channel,
-            entered_by=interaction.user.name,
-            cmd=self.view.command_text,
-            timestamp=now,
-        )
+            target_msg = interaction.message or self.view.message
+            if target_msg is not None:
+                try:
+                    await target_msg.edit(embed=self.view.embed, view=self.view)
+                except Exception:
+                    logger.exception("Failed to edit SetupView message after save")
+
+            await _write_setup_guild_log(
+                self.view.firebase_mgr,
+                updated_state,
+                channel=interaction.channel,
+                entered_by=interaction.user.name,
+                cmd=self.view.command_text,
+                timestamp=now,
+            )
+        finally:
+            self.view._submitting = False
 
 
 class _CancelSetupButton(discord.ui.Button):
@@ -383,6 +404,7 @@ class SetupView(discord.ui.View):
             self.is_reconfigure and main is not None and not main.all_balances_zero()
         )
         self.selected_members: list[Any] = []
+        self._submitting: bool = False
         self.saved: bool = False
         self.cancelled: bool = False
         self.added_users: dict[str, str] = {}
