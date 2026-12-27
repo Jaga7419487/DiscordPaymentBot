@@ -243,6 +243,22 @@ class GroupMetaModal(discord.ui.Modal):
         self.stop()
 
 
+async def _defer_if_busy(view: Any, interaction: discord.Interaction) -> bool:
+    if (
+        getattr(view, "_submitting", False)
+        or getattr(view, "saved", False)
+        or getattr(view, "created", False)
+        or getattr(view, "cancelled", False)
+    ):
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.defer()
+            except Exception:
+                logger.exception("Failed to defer interaction while group view is busy")
+        return True
+    return False
+
+
 class _GroupMemberSelect(discord.ui.Select):
     def __init__(
         self,
@@ -264,6 +280,8 @@ class _GroupMemberSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.selected_members = list(dict.fromkeys(self.values))
         for opt in self.options:
             opt.default = opt.value in self.view.selected_members
@@ -293,6 +311,8 @@ class _GroupPaymentChannelSelect(discord.ui.ChannelSelect):
         super().__init__(**kwargs)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.payment_channel_id = (
             int(self.values[0].id) if self.values else None
         )
@@ -318,6 +338,8 @@ class _GroupLogChannelSelect(discord.ui.ChannelSelect):
         super().__init__(**kwargs)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.log_channel_id = (
             int(self.values[0].id) if self.values else None
         )
@@ -333,6 +355,8 @@ class _GroupCreateMetaButton(discord.ui.Button):
         super().__init__(label="Name & Currency", row=3)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         modal = GroupMetaModal(
             name=self.view.group_name,
             currency=self.view.base_currency,
@@ -354,6 +378,8 @@ class _ClearChannelsButton(discord.ui.Button):
         super().__init__(label="Clear Channels", row=3)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.payment_channel_id = None
         self.view.log_channel_id = None
         _set_channel_select_default(self.view.payment_select, None)
@@ -462,6 +488,8 @@ class _CancelGroupViewButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.cancelled = True
         for child in self.view.children:
             child.disabled = True
@@ -606,6 +634,8 @@ class _GroupEditMetaButton(discord.ui.Button):
         super().__init__(label="Rename / Currency", row=3)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         modal = GroupMetaModal(
             name=self.view.group_name,
             currency=self.view.base_currency,
@@ -643,6 +673,41 @@ class _SaveGroupEditButton(discord.ui.Button):
         try:
             if not interaction.response.is_done():
                 await interaction.response.defer()
+
+            live_group = self.view.guild_state.groups.get(self.view.group.ledger_id)
+            caller_name = self.view.guild_state.get_username_by_discord_id(
+                interaction.user.id
+            )
+            if (
+                live_group is None
+                or caller_name is None
+                or not live_group.has_member(caller_name)
+            ):
+                refusal_msg = (
+                    "This group no longer exists."
+                    if live_group is None
+                    else f"You are no longer a member of group '{live_group.name}'."
+                )
+                for child in self.view.children:
+                    child.disabled = True
+                self.view.update_embed(status_note=refusal_msg)
+                self.view.stop()
+
+                target_msg = interaction.message or self.view.message
+                if target_msg is not None:
+                    try:
+                        await target_msg.edit(embed=self.view.embed, view=self.view)
+                    except Exception:
+                        logger.exception(
+                            "Failed to edit GroupEditView message after authorization refusal"
+                        )
+                try:
+                    await interaction.followup.send(refusal_msg, ephemeral=True)
+                except Exception:
+                    logger.exception(
+                        "Failed to send group edit authorization refusal followup"
+                    )
+                return
 
             now = datetime.now(TIMEZONE)
             new_members = (
@@ -1107,6 +1172,7 @@ async def handle_group_command(
             await ctx.send("Usage: `!group add <name> <u1,u2,...>`")
             return
 
+        actually_added = [u for u in to_add if not group.has_member(u)]
         new_members = list(dict.fromkeys([*group.users, *to_add]))
         ok, msg = await asyncio.to_thread(
             runtime_manager.edit_group,
@@ -1129,10 +1195,17 @@ async def handle_group_command(
                 ledger_name=group.name,
             )
             effective_log_ch = guild_state.get_log_channel_id(group.ledger_id)
+            audit_text = (
+                f"[{group.name}] {ctx.author.name} added member(s) "
+                f"{', '.join(actually_added)} to group '{group.name}'."
+                if actually_added
+                else f"[{group.name}] {ctx.author.name} ran !group add for "
+                f"'{group.name}' (no new members added)."
+            )
             await _send_audit_notice(
                 bot,
                 effective_log_ch,
-                f"[{group.name}] {ctx.author.name} added member(s) {', '.join(to_add)} to group '{group.name}'.",
+                audit_text,
             )
         return
 

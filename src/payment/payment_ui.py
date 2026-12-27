@@ -396,7 +396,11 @@ class InputView(discord.ui.View):
         self.paid_text = paid_text
         self.amount_text = amount
         self.service_charge = service_charge
-        self.currency = self.base_currency if currency is None else currency
+        self.currency = (
+            self.base_currency
+            if currency is None
+            else (str(currency).strip().upper() or self.base_currency)
+        )
         self.reason = reason
 
         self.embed_text = discord.Embed(

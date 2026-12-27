@@ -1466,9 +1466,8 @@ function initFormControls() {
     state.items = updated.items;
 
     renderPayerPills();
-    renderAllItems();
     updateFxNote();
-    recomputeAndRenderSummary();
+    renderAllItems();
   });
 
   dom.titleInput.addEventListener("input", () => {

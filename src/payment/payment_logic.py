@@ -228,7 +228,7 @@ def show_logs(
     if command_type == "all":
         command_type = None
 
-    logs = runtime_manager._get_repo().get_guild_logs(
+    logs = runtime_manager.repo.get_guild_logs(
         guild_state.guild_id,
         n,
         ledger_id=ledger.ledger_id,
@@ -499,7 +499,7 @@ async def payment_system(
     scopes = guild_state.build_scopes_for_discord_user(ctx.author.id)
     pipeline = PaymentPipeline(
         guild_state.main_ledger,
-        mgr._get_repo(),
+        mgr.repo,
         task_tracker=track_background_task,
     )
     await pipeline.run_pm_command(

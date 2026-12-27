@@ -139,7 +139,7 @@ class GuildState:
 
         Returns ``(ledger, error, auto_selected)``.
         """
-        if self.main_ledger is None:
+        if not self.setup_complete or self.main_ledger is None:
             return None, _NOT_SET_UP_MSG, False
 
         if explicit_target is not None:
@@ -256,6 +256,11 @@ class GuildRuntimeManager:
 
         return get_firebase_manager()
 
+    @property
+    def repo(self) -> Any:
+        """Return the backing Firestore repository, resolving lazily if needed."""
+        return self._get_repo()
+
     def start_worker(self) -> None:
         """Start the single shared SyncWorker thread (idempotent)."""
         self.sync_worker.start()
@@ -370,12 +375,14 @@ class GuildRuntimeManager:
             )
             is_reconfigure = state.setup_complete and state.main_ledger is not None
 
-            if is_reconfigure:
+            currency_changed = (
+                is_reconfigure
+                and state.main_ledger is not None
+                and currency != state.main_ledger.base_currency
+            )
+            if currency_changed:
                 assert state.main_ledger is not None
-                if (
-                    currency != state.main_ledger.base_currency
-                    and not state.main_ledger.all_balances_zero()
-                ):
+                if not state.main_ledger.all_balances_zero():
                     return (
                         False,
                         f"Cannot change base currency from {state.main_ledger.base_currency} "
@@ -411,6 +418,18 @@ class GuildRuntimeManager:
                 if did is not None:
                     existing_discord_ids.add(did)
 
+            if currency_changed:
+                assert state.main_ledger is not None
+                if not self.sync_worker.flush(timeout=_FLUSH_TIMEOUT_SECONDS):
+                    return False, _FLUSH_TIMEOUT_MSG, state
+                if not state.main_ledger.all_balances_zero():
+                    return (
+                        False,
+                        f"Cannot change base currency from {state.main_ledger.base_currency} "
+                        f"to {currency} while any server balance is non-zero.",
+                        state,
+                    )
+
             self._get_repo().save_guild_setup(
                 gid,
                 payment_channel_id=resolved_pay_ch,
@@ -428,11 +447,9 @@ class GuildRuntimeManager:
                 state.main_ledger.log_channel_id = resolved_log_ch
                 state.main_ledger.base_currency = currency
                 if new_users:
-                    records = state.main_ledger.records
                     for uname, did in new_users.items():
                         state.users[uname] = did
-                        records[uname] = 0.0
-                    state.main_ledger.replace_records(records)
+                    state.main_ledger.add_members(list(new_users.keys()))
                 return (
                     True,
                     f"Server settings updated! Payment: <#{resolved_pay_ch}>, "
@@ -511,9 +528,7 @@ class GuildRuntimeManager:
 
             self._get_repo().create_guild_user_batch(gid, uname, did, timestamp)
             state.users[uname] = did
-            records = state.main_ledger.records
-            records[uname] = 0.0
-            state.main_ledger.replace_records(records)
+            state.main_ledger.add_members([uname])
             suffix = f" linked to <@{did}>." if did is not None else "."
             return True, f"Created user '{uname}'{suffix}"
 
@@ -587,47 +602,53 @@ class GuildRuntimeManager:
             if uname not in state.users:
                 return False, f"User '{uname}' does not exist."
 
-            if (
-                state.main_ledger.has_member(uname)
-                and state.main_ledger.member_balance(uname) != 0.0
-            ):
-                bal = state.main_ledger.member_balance(uname)
-                return (
-                    False,
-                    f"Cannot delete '{uname}': non-zero balance ({bal} {state.main_ledger.base_currency}) "
-                    "in server ledger.",
-                )
+            def _check_zero_and_sole() -> tuple[str | None, list[PaymentLedger]]:
+                assert state.main_ledger is not None
+                if (
+                    state.main_ledger.has_member(uname)
+                    and state.main_ledger.member_balance(uname) != 0.0
+                ):
+                    bal = state.main_ledger.member_balance(uname)
+                    return (
+                        f"Cannot delete '{uname}': non-zero balance ({bal} {state.main_ledger.base_currency}) "
+                        "in server ledger.",
+                        [],
+                    )
+                groups_for_user = state.get_user_groups(uname)
+                for group in groups_for_user:
+                    if group.member_balance(uname) != 0.0:
+                        bal = group.member_balance(uname)
+                        return (
+                            f"Cannot delete '{uname}': non-zero balance ({bal} {group.base_currency}) "
+                            f"in group '{group.name}'.",
+                            [],
+                        )
+                    if len(group.users) <= 1:
+                        return (
+                            f"Cannot delete '{uname}': sole remaining member of group '{group.name}'. "
+                            f"Run `!group delete {group.name}` first.",
+                            [],
+                        )
+                return None, groups_for_user
 
-            user_groups = state.get_user_groups(uname)
-            for group in user_groups:
-                if group.member_balance(uname) != 0.0:
-                    bal = group.member_balance(uname)
-                    return (
-                        False,
-                        f"Cannot delete '{uname}': non-zero balance ({bal} {group.base_currency}) "
-                        f"in group '{group.name}'.",
-                    )
-                if len(group.users) <= 1:
-                    return (
-                        False,
-                        f"Cannot delete '{uname}': sole remaining member of group '{group.name}'. "
-                        f"Run `!group delete {group.name}` first.",
-                    )
+            guard_err, user_groups = _check_zero_and_sole()
+            if guard_err is not None:
+                return False, guard_err
 
             if not self.sync_worker.flush(timeout=_FLUSH_TIMEOUT_SECONDS):
                 return False, _FLUSH_TIMEOUT_MSG
+
+            guard_err, user_groups = _check_zero_and_sole()
+            if guard_err is not None:
+                return False, guard_err
 
             group_ids = [group.ledger_id for group in user_groups]
             self._get_repo().delete_guild_user_batch(gid, uname, group_ids, timestamp)
 
             del state.users[uname]
-            main_records = state.main_ledger.records
-            main_records.pop(uname, None)
-            state.main_ledger.replace_records(main_records)
+            state.main_ledger.remove_members([uname])
             for group in user_groups:
-                g_records = group.records
-                g_records.pop(uname, None)
-                group.replace_records(g_records)
+                group.remove_members([uname])
             return True, f"Deleted user '{uname}'."
 
     def create_group(
@@ -670,7 +691,7 @@ class GuildRuntimeManager:
 
             currency = (
                 base_currency.strip().upper()
-                if base_currency
+                if base_currency and base_currency.strip()
                 else state.main_ledger.base_currency
             )
             if currency not in SUPPORTED_CURRENCY:
@@ -825,9 +846,32 @@ class GuildRuntimeManager:
                     int(log_channel_id) if log_channel_id is not None else None
                 )
 
-            if remove_members:
+            if remove_members or "baseCurrency" in updates:
                 if not self.sync_worker.flush(timeout=_FLUSH_TIMEOUT_SECONDS):
                     return False, _FLUSH_TIMEOUT_MSG
+                if "baseCurrency" in updates and not group.all_balances_zero():
+                    return (
+                        False,
+                        f"Cannot change base currency of group '{group.name}' from "
+                        f"{group.base_currency} to {updates['baseCurrency']} while any balance is non-zero.",
+                    )
+                if remove_members:
+                    post_flush_records = group.records
+                    nonzero_removed = [
+                        m
+                        for m in remove_members
+                        if post_flush_records.get(m, 0.0) != 0.0
+                    ]
+                    if nonzero_removed:
+                        details = ", ".join(
+                            f"{m} ({post_flush_records[m]} {group.base_currency})"
+                            for m in nonzero_removed
+                        )
+                        return (
+                            False,
+                            f"Cannot remove member(s) with non-zero balance from group "
+                            f"'{group.name}': {details}.",
+                        )
 
             updates["updatedAt"] = timestamp.astimezone(TIMEZONE)
             self._get_repo().update_guild_ledger(
@@ -842,13 +886,10 @@ class GuildRuntimeManager:
                 group.payment_channel_id = updates["paymentChannelId"]
             if log_channel_id is not _UNSET:
                 group.log_channel_id = updates["logChannelId"]
-            if added_members or remove_members:
-                new_recs = group.records
-                for member in remove_members:
-                    new_recs.pop(member, None)
-                for member in added_members:
-                    new_recs[member] = 0.0
-                group.replace_records(new_recs)
+            if remove_members:
+                group.remove_members(remove_members)
+            if added_members:
+                group.add_members(added_members)
 
             return True, f"Updated group '{group.name}'."
 
@@ -892,15 +933,29 @@ class GuildRuntimeManager:
             if not self.sync_worker.flush(timeout=_FLUSH_TIMEOUT_SECONDS):
                 return False, _FLUSH_TIMEOUT_MSG
 
+            if not group.has_member(uname):
+                return False, f"You are not a member of group '{group.name}'."
+            if group.member_balance(uname) != 0.0:
+                bal = group.member_balance(uname)
+                return (
+                    False,
+                    f"Cannot leave group '{group.name}': your balance is non-zero "
+                    f"({bal} {group.base_currency}).",
+                )
+            if len(group.users) <= 1:
+                return (
+                    False,
+                    f"Cannot leave group '{group.name}': you are the last remaining member. "
+                    f"Run `!group delete {group.name}` instead.",
+                )
+
             self._get_repo().update_guild_ledger(
                 gid,
                 group_id,
                 {"updatedAt": timestamp.astimezone(TIMEZONE)},
                 remove_members=[uname],
             )
-            new_recs = group.records
-            new_recs.pop(uname, None)
-            group.replace_records(new_recs)
+            group.remove_members([uname])
             return True, f"Left group '{group.name}'."
 
     def delete_group(
@@ -932,6 +987,16 @@ class GuildRuntimeManager:
             if not self.sync_worker.flush(timeout=_FLUSH_TIMEOUT_SECONDS):
                 return False, _FLUSH_TIMEOUT_MSG
 
+            nonzero = [(u, bal) for u, bal in group.records.items() if bal != 0.0]
+            if nonzero:
+                details = ", ".join(
+                    f"{u} ({bal} {group.base_currency})" for u, bal in nonzero
+                )
+                return (
+                    False,
+                    f"Cannot delete group '{group.name}': non-zero balances remain for {details}.",
+                )
+
             self._get_repo().delete_guild_ledger(gid, group_id)
             del state.groups[group_id]
             return True, f"Deleted group '{group.name}'."
@@ -949,12 +1014,18 @@ class GuildRuntimeManager:
             if ledger is None:
                 return None
 
+            if not self.sync_worker.flush(timeout=_FLUSH_TIMEOUT_SECONDS):
+                return None
+
+            version_before = ledger.mutation_version
             doc = self._get_repo().get_guild_ledger(gid, ledger_id)
             if not isinstance(doc, Mapping):
                 return None
 
-            balances = doc.get("balances") or {}
-            ledger.replace_records(balances)
+            raw_balances = doc.get("balances")
+            balances = raw_balances if isinstance(raw_balances, Mapping) else {}
+            if not ledger.replace_records(balances, expected_version=version_before):
+                return None
             if doc.get("baseCurrency"):
                 ledger.base_currency = str(doc["baseCurrency"]).upper()
             if doc.get("name"):

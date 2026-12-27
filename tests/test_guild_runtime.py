@@ -1058,3 +1058,107 @@ def test_refetch_ledger_and_validate_undo_target():
     assert ok_del is True
     assert mgr.validate_undo_target("100", grp.ledger_id, ["jaga", "larry"]) is None
     assert state.get_ledger(grp.ledger_id) is None
+
+
+def test_refetch_ledger_flushes_worker_and_skips_stale_overwrite_on_concurrent_transfer():
+    # 1. Flush runs before Firestore read so queued writes are not overwritten by stale remote data
+    repo = FakeGuildRepo(balance_write_delay=0.03)
+    real_worker = SyncWorker(repo=repo)
+    mgr = GuildRuntimeManager(repo, sync_worker=real_worker)
+    mgr.start_worker()
+    try:
+        state = _setup_standard_guild(repo, mgr)
+        assert mgr.repo is repo
+        state.main_ledger.apply_transfer("larry", "jaga", 40.0, TS)
+        # Immediately call refetch_ledger before background worker finishes writing
+        refetched = mgr.refetch_ledger("100", "main")
+        assert refetched == {"jaga": 40.0, "larry": -40.0, "tom": 0.0}
+        assert state.main_ledger.records == {"jaga": 40.0, "larry": -40.0, "tom": 0.0}
+    finally:
+        mgr.stop_worker(timeout=2.0)
+
+    # 2. If a concurrent apply_transfer runs while get_guild_ledger is in flight,
+    # refetch_ledger must skip overwriting in-memory balances and return None
+    repo2 = FakeGuildRepo()
+    worker2 = RecordingSyncWorker(repo2)
+    mgr2 = GuildRuntimeManager(repo2, sync_worker=worker2)
+    state2 = _setup_standard_guild(repo2, mgr2)
+    orig_get_ledger = repo2.get_guild_ledger
+
+    def concurrent_get_ledger(guild_id: str, ledger_id: str):
+        stale_doc = orig_get_ledger(guild_id, ledger_id)
+        # Simulate a new transfer arriving while the Firestore read is in flight
+        state2.main_ledger.apply_transfer("larry", "jaga", 75.0, TS)
+        return stale_doc
+
+    repo2.get_guild_ledger = concurrent_get_ledger  # type: ignore[method-assign]
+    result = mgr2.refetch_ledger("100", "main")
+    assert result is None
+    assert state2.main_ledger.records == {"jaga": 75.0, "larry": -75.0, "tom": 0.0}
+
+    # 3. Flush timeout returns None without calling get_guild_ledger
+    worker2.flush_result = False
+    assert mgr2.refetch_ledger("100", "main") is None
+
+
+def test_structural_mutations_preserve_concurrent_transfers_and_reverify_zero_after_flush():
+    repo = FakeGuildRepo()
+    worker = RecordingSyncWorker(repo)
+    mgr = GuildRuntimeManager(repo, sync_worker=worker)
+    state = _setup_standard_guild(repo, mgr)
+
+    ok, _, grp = mgr.create_group(
+        "100",
+        creator_username="jaga",
+        name="trip",
+        members=["jaga", "larry", "tom"],
+        base_currency="   ",  # whitespace-only defaults to main currency
+        timestamp=TS,
+    )
+    assert ok and grp is not None
+    assert grp.base_currency == "HKD"
+
+    # Simulate a concurrent transfer on unrelated members (larry -> jaga) during create_guild_user_batch
+    orig_create_batch = repo.create_guild_user_batch
+
+    def create_with_concurrent_transfer(*args, **kwargs):
+        state.main_ledger.apply_transfer("larry", "jaga", 55.0, TS)
+        return orig_create_batch(*args, **kwargs)
+
+    repo.create_guild_user_batch = create_with_concurrent_transfer  # type: ignore[method-assign]
+    ok_add, _ = mgr.create_user("100", "alice", "201", TS)
+    assert ok_add is True
+    # Concurrent transfer MUST NOT be clobbered by create_user
+    assert state.main_ledger.records["jaga"] == 55.0
+    assert state.main_ledger.records["larry"] == -55.0
+    assert state.main_ledger.records["alice"] == 0.0
+
+    # Simulate a concurrent transfer making tom non-zero during flush in leave_group -> blocked before Firestore write
+    orig_flush = worker.flush
+    injected = {"done": False}
+
+    def flush_with_transfer(timeout=None):
+        if not injected["done"]:
+            injected["done"] = True
+            grp.apply_transfer("tom", "jaga", 15.0, TS)
+        return orig_flush(timeout=timeout)
+
+    worker.flush = flush_with_transfer  # type: ignore[method-assign]
+    repo.events.clear()
+    ok_leave, msg_leave = mgr.leave_group("100", grp.ledger_id, "tom", TS)
+    assert ok_leave is False
+    assert "non-zero" in msg_leave.lower()
+    assert grp.has_member("tom")
+    assert not any(e[0] == "update_guild_ledger" for e in repo.events)
+
+    # resolve_target_ledger rejects setup_complete=False even if main_ledger is populated
+    incomplete = GuildState(
+        guild_id="999",
+        active=True,
+        setup_complete=False,
+        main_ledger=state.main_ledger,
+    )
+    ledger_res, err_res, auto_res = incomplete.resolve_target_ledger(1001, 101)
+    assert ledger_res is None and auto_res is False
+    assert err_res is not None and "!setup" in err_res
+

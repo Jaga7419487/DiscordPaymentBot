@@ -81,8 +81,17 @@ class SyncWorker:
             worker = self._worker_thread
             if worker is None or not worker.is_alive():
                 return True
-            event = threading.Event()
-            self._queue.put({"type": "__flush__", "event": event})
+            if self._stop_requested:
+                stopping_worker = worker
+                event = None
+            else:
+                stopping_worker = None
+                event = threading.Event()
+                self._queue.put({"type": "__flush__", "event": event})
+        if stopping_worker is not None:
+            stopping_worker.join(timeout=timeout)
+            return not stopping_worker.is_alive()
+        assert event is not None
         return event.wait(timeout=timeout)
 
     def _run(self) -> None:

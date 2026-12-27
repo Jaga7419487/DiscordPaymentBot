@@ -44,6 +44,8 @@ def exchange_currency(
     response = requests.get(url, headers=headers, timeout=15)
     payload = response.json()
     rates = payload.get("rates", {}) if isinstance(payload, dict) else {}
+    if not isinstance(rates, dict):
+        rates = {}
     to_rate = rates.get(to_code)
     from_rate = rates.get(from_code)
     if not (_is_positive_finite_number(to_rate) and _is_positive_finite_number(from_rate)):

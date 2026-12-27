@@ -135,14 +135,13 @@ def create_bot(
                 app_info = await bot.application_info()
                 owner = getattr(app_info, "owner", None)
                 cached_owner_id[0] = getattr(owner, "id", None)
+                owner_resolved[0] = True
             except Exception:
                 logger.warning(
                     "Failed to resolve bot owner via application_info()",
                     exc_info=True,
                 )
                 cached_owner_id[0] = None
-            finally:
-                owner_resolved[0] = True
         return cached_owner_id[0]
 
     async def notify_error(ctx: commands.Context, error: Exception) -> None:

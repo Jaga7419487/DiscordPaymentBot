@@ -809,9 +809,9 @@ class PaymentPipeline:
                     return
             for draft in result.drafts:
                 involved = [*draft.ppl_to_pay.split(","), draft.ppl_get_paid]
-                invalid_members = [
-                    u for u in involved if not live_ledger.has_member(u)
-                ]
+                invalid_members = list(
+                    dict.fromkeys(u for u in involved if not live_ledger.has_member(u))
+                )
                 if invalid_members:
                     await ctx.reply(
                         B(
@@ -916,7 +916,7 @@ class PaymentPipeline:
                 receipt_starter=receipt_starter,
                 guild_state=guild_state,
                 default_ledger=target_ledger,
-                available_scopes=available_scopes,
+                available_scopes=None if guild_state is not None else available_scopes,
                 runtime_manager=runtime_manager,
             )
 
@@ -925,7 +925,7 @@ class PaymentPipeline:
 
         undo_validator = (
             runtime_manager.validate_undo_target
-            if runtime_manager is not None
+            if runtime_manager is not None and target_guild_id is not None
             else None
         )
 

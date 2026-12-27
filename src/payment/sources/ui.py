@@ -45,6 +45,19 @@ class UISource:
         prev_draft: PaymentDraft | None = None,
     ) -> AcquireResult:
         users = self.ledger.users
+        if not users:
+            await ctx.reply(
+                B(
+                    "No registered users in this ledger yet. "
+                    "Run !create <name> [@user] in the main payment channel first."
+                )
+            )
+            return AcquireResult(
+                drafts=[],
+                errors=[],
+                allows_edit=False,
+                timed_out=True,
+            )
         ledger_id = getattr(self.ledger, "ledger_id", "main")
         ledger_name = getattr(self.ledger, "name", "server")
         is_main = getattr(self.ledger, "is_main", ledger_id == "main")

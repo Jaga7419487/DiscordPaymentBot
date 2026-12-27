@@ -329,3 +329,52 @@ def test_importing_sync_worker_does_not_import_firebase_or_payment_logic():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_sync_worker_flush_after_timed_out_stop_joins_instead_of_hanging():
+    started = threading.Event()
+    release = threading.Event()
+    ts = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)
+
+    class BlockingRepo:
+        def __init__(self):
+            self.events = []
+
+        def update_ledger_balances(self, guild_id, ledger_id, balances, timestamp):
+            started.set()
+            release.wait(timeout=5.0)
+            self.events.append((guild_id, ledger_id, dict(balances), timestamp))
+
+    repo = BlockingRepo()
+    worker = SyncWorker(repo=repo)
+    worker.start()
+    try:
+        worker.enqueue(
+            {
+                "type": "update_balances",
+                "guild_id": "g1",
+                "ledger_id": "main",
+                "balances": {"jaga": 10.0},
+                "timestamp": ts,
+            }
+        )
+        assert started.wait(timeout=2.0)
+
+        # stop() times out while worker is still executing the blocking task,
+        # leaving _stop_requested=True and a None sentinel queued.
+        worker.stop(timeout=0.05)
+        assert worker.is_alive is True
+
+        # Calling flush() while blocked returns False promptly on timeout
+        assert worker.flush(timeout=0.05) is False
+
+        # Releasing the worker lets flush() join the exiting thread and return True
+        release.set()
+        assert worker.flush(timeout=2.0) is True
+        assert worker.is_alive is False
+    finally:
+        release.set()
+        worker.stop(timeout=2.0)
+
+    assert len(repo.events) == 1
+

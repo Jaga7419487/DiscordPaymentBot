@@ -314,7 +314,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional path to a JSON file mapping lowercase usernames to Discord user IDs.",
     )
-    parser.add_argument(
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview migration summary without writing to Firestore (default).",
+    )
+    mode_group.add_argument(
         "--apply",
         action="store_true",
         help="Write migrated documents to Firestore (omit for dry-run).",
@@ -340,6 +346,13 @@ def _load_user_mapping_file(path_str: str) -> dict[str, str]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        guild_id_str = str(args.guild_id).strip()
+        if not guild_id_str:
+            raise ValueError("guild_id must be a non-empty string.")
+        currency = str(args.base_currency).strip().upper()
+        if currency not in SUPPORTED_CURRENCY:
+            raise ValueError(f"Unsupported base currency: {args.base_currency!r}")
+
         user_mapping = (
             _load_user_mapping_file(args.user_mapping)
             if args.user_mapping is not None
@@ -348,10 +361,10 @@ def main(argv: list[str] | None = None) -> int:
         db = _init_firestore_client()
         summary = migrate_legacy_firestore(
             db,
-            guild_id=args.guild_id,
+            guild_id=guild_id_str,
             payment_channel_id=args.payment_channel_id,
             log_channel_id=args.log_channel_id,
-            base_currency=args.base_currency,
+            base_currency=currency,
             user_mapping=user_mapping,
             apply=args.apply,
             force=args.force,

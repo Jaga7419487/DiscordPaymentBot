@@ -2141,3 +2141,154 @@ def test_submit_runtime_manager_wires_undo_validator_guard(monkeypatch):
     asyncio.run(_run())
 
 
+def test_submit_session_fallback_uses_get_runtime_manager_and_dead_pipeline_removed(monkeypatch):
+    import payment.payment_logic as pl
+
+    with pytest.raises(RuntimeError):
+        session_service._resolve_payment_pipeline(None, None)
+
+    async def _run():
+        FakeUndoView.instances.clear()
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        rm, repo, guild_id, group_id = _make_multi_guild_runtime(active=True)
+        # Seed session in a non-payment channel (9999) to also verify channel_label == "others"
+        _seed_guild_session(
+            store,
+            rm,
+            guild_id,
+            session_id="sess-fallback-rm",
+            default_ledger_id="main",
+            channel_id=9999,
+        )
+
+        orig_msg = FakeDiscordMessage(msg_id=1455212140129685574)
+        other_ch = FakeDiscordChannel(9999, original_message=orig_msg)
+        main_log_ch = FakeDiscordChannel(5002)
+        bot = FakeDiscordBot({9999: other_ch, 5002: main_log_ch})
+
+        prev_rm = pl._runtime_manager
+        pl.set_runtime_manager(rm)
+        try:
+            result = await submit_session(
+                {
+                    "sessionId": "sess-fallback-rm",
+                    "ledgerId": "main",
+                    "payer": "jaga",
+                    "title": "Fallback Test",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [{"name": "Coffee", "price": 40.0, "owners": ["larry"]}],
+                },
+                bot,
+                store,
+                bus,
+                # runtime_manager, payment_pipeline, payment_ops ALL None -> calls get_runtime_manager()
+            )
+            assert result["status"] == "SUBMITTED"
+            assert rm.get_guild(guild_id).main_ledger.records["jaga"] == 40.0
+            assert repo.guild_logs[-1]["channel_label"] == "others"
+        finally:
+            pl.set_runtime_manager(prev_rm)
+            rm.stop_worker(timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_submit_validation_guards_setup_incomplete_missing_userid_and_malformed_scopes():
+    store, collection, _ = _make_store()
+    bus = SessionEventBus()
+    rm, repo, guild_id, group_id = _make_multi_guild_runtime(active=True)
+    backend.configure_app(
+        backend.app,
+        bot=FakeDiscordBot({}),
+        store=store,
+        event_bus=bus,
+        runtime_manager=rm,
+    )
+
+    try:
+        with TestClient(backend.app) as client:
+            # 1. Missing userId on a custom group session -> fail closed with 400 + claim reverted
+            _seed_guild_session(
+                store,
+                rm,
+                guild_id,
+                session_id="sess-no-uid",
+                default_ledger_id=group_id,
+            )
+            collection._docs["sess-no-uid"]["discordInfo"].pop("userId", None)
+
+            r_uid = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-no-uid",
+                    "ledgerId": group_id,
+                    "payer": "jaga",
+                    "title": "No UID",
+                    "currency": "JPY",
+                    "serviceCharge": False,
+                    "items": [{"name": "Ramen", "price": 500.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_uid.status_code == 400
+            assert "no longer a member" in r_uid.json()["detail"].lower()
+            assert store.get_session("sess-no-uid")["status"] == "READY"
+
+            # 2. Malformed non-list scopes -> 400 + claim reverted
+            _seed_guild_session(
+                store,
+                rm,
+                guild_id,
+                session_id="sess-bad-scopes",
+                default_ledger_id="main",
+            )
+            collection._docs["sess-bad-scopes"]["scopes"] = "not-a-list"
+
+            r_scopes = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-bad-scopes",
+                    "ledgerId": "main",
+                    "payer": "jaga",
+                    "title": "Bad Scopes",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [{"name": "Tea", "price": 20.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_scopes.status_code == 400
+            assert "malformed" in r_scopes.json()["detail"].lower()
+            assert store.get_session("sess-bad-scopes")["status"] == "READY"
+
+            # 3. Guild with setup_complete=False -> 400 + claim reverted
+            _seed_guild_session(
+                store,
+                rm,
+                guild_id,
+                session_id="sess-unconfigured",
+                default_ledger_id="main",
+            )
+            rm.get_guild(guild_id).setup_complete = False
+
+            r_setup = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-unconfigured",
+                    "ledgerId": "main",
+                    "payer": "jaga",
+                    "title": "Unconfigured",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [{"name": "Tea", "price": 20.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_setup.status_code == 400
+            assert "!setup" in r_setup.json()["detail"].lower()
+            assert store.get_session("sess-unconfigured")["status"] == "READY"
+    finally:
+        rm.stop_worker(timeout=2.0)
+        backend.configure_app(backend.app)
+
+
+

@@ -1910,3 +1910,54 @@ def test_undo_guard_blocks_reversal_when_group_or_user_deleted():
         for r in edit_msg.replies
     )
 
+
+def test_pm_ui_mode_on_zero_user_ledger_replies_cleanly_without_constructing_input_view():
+    empty_ledger = PaymentLedger(
+        repo=SimpleNamespace(),
+        initial_records={},
+        guild_id="guild-empty",
+        ledger_id="main",
+        name="server",
+        is_main=True,
+        base_currency="HKD",
+        payment_channel_id=PAYMENT_CHANNEL_ID,
+        log_channel_id=LOG_CHANNEL_ID,
+    )
+    log_store = FakeGuildLogStore()
+    payment_ch = FakeChannel(PAYMENT_CHANNEL_ID)
+    bot = FakeBot({PAYMENT_CHANNEL_ID: payment_ch})
+
+    constructed = False
+
+    class ForbiddenInputView:
+        def __init__(self, *args, **kwargs):
+            nonlocal constructed
+            constructed = True
+            raise AssertionError("InputView must not be constructed for a 0-user ledger")
+
+    pipeline = PaymentPipeline(
+        empty_ledger,
+        log_store,
+        input_view_cls=ForbiddenInputView,
+    )
+    ctx = FakeContext("!pm", channel=payment_ch, msg_id=9901)
+    asyncio.run(pipeline.run_pm_command(bot, ctx))
+
+    assert constructed is False
+    assert len(ctx.replies) == 1
+    assert "No registered users in this ledger yet" in ctx.replies[0]["content"]
+    assert "!create" in ctx.replies[0]["content"]
+
+
+def test_input_view_normalizes_currency_argument():
+    async def _run():
+        from payment.payment_ui import InputView
+
+        view = InputView(12345, ["jaga", "larry"], currency="  jpy ", base_currency="HKD")
+        assert view.currency == "JPY"
+        view_blank = InputView(12345, ["jaga", "larry"], currency="   ", base_currency="SGD")
+        assert view_blank.currency == "SGD"
+
+    asyncio.run(_run())
+
+

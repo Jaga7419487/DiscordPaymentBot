@@ -1615,3 +1615,103 @@ def test_submit_buttons_failure_sends_ephemeral_followup_and_allows_retry() -> N
             runtime.stop_worker()
 
     asyncio.run(run())
+
+
+def test_group_edit_view_save_blocked_after_caller_removed_and_cancel_blocked_while_submitting() -> None:
+    async def run() -> None:
+        repo, runtime = _make_seeded_runtime(
+            groups={
+                "g-japan": {
+                    "name": "japan",
+                    "isMain": False,
+                    "baseCurrency": "JPY",
+                    "paymentChannelId": None,
+                    "logChannelId": None,
+                    "balances": {"jaga": 0.0, "larry": 0.0},
+                    "createdBy": "jaga",
+                    "createdAt": TS,
+                    "updatedAt": TS,
+                }
+            }
+        )
+        try:
+            state = runtime.get_guild("1001")
+            group = state.get_group_by_name("japan")
+            assert group is not None
+            ch_pay = FakeChannel(111)
+            ch_log = FakeChannel(222)
+            guild = FakeGuild(1001, channels={111: ch_pay, 222: ch_log})
+            bot = FakeBot(channels={111: ch_pay, 222: ch_log})
+
+            # 1. TOCTOU: jaga (user_id=100) opens GroupEditView, then is removed from group before clicking Save
+            edit_view = GroupEditView(100, group, state, runtime, firebase_mgr=repo, bot=bot)
+            edit_view.group_name = "hijacked"
+            group.remove_members(["jaga"])
+
+            edit_calls = 0
+            orig_edit = runtime.edit_group
+
+            def spy_edit(*args: Any, **kwargs: Any) -> Any:
+                nonlocal edit_calls
+                edit_calls += 1
+                return orig_edit(*args, **kwargs)
+
+            runtime.edit_group = spy_edit  # type: ignore[method-assign]
+            save_btn = next(
+                c for c in edit_view.children if isinstance(c, discord.ui.Button) and c.label == "Save"
+            )
+            inter = FakeInteraction(user_id=100, channel=ch_pay)
+            await save_btn.callback(inter)
+
+            assert edit_calls == 0
+            assert group.name == "japan"
+            assert edit_view.saved is False
+            assert edit_view.is_finished() is True
+            assert all(c.disabled for c in edit_view.children)
+            assert len(inter.followup.messages) == 1
+            assert inter.followup.messages[0].get("ephemeral") is True
+            assert "no longer a member" in (inter.followup.messages[0]["content"] or "").lower()
+
+            # 2. Cancel & select callbacks ignored while _submitting is True
+            runtime.edit_group = orig_edit  # type: ignore[method-assign]
+            group.add_members(["jaga"])
+
+            setup_view = SetupView(100, runtime, repo, state, guild=guild)
+            setup_view._submitting = True
+            setup_cancel = next(
+                c for c in setup_view.children if isinstance(c, discord.ui.Button) and c.label == "Cancel"
+            )
+            cancel_inter = FakeInteraction(user_id=100, channel=ch_pay)
+            await setup_cancel.callback(cancel_inter)
+            assert cancel_inter.response.deferred is True
+            assert setup_view.cancelled is False
+            assert setup_view.is_finished() is False
+
+            edit_view2 = GroupEditView(100, group, state, runtime, firebase_mgr=repo, bot=bot)
+            edit_view2._submitting = True
+            grp_cancel = next(
+                c for c in edit_view2.children if isinstance(c, discord.ui.Button) and c.label == "Cancel"
+            )
+            grp_cancel_inter = FakeInteraction(user_id=100, channel=ch_pay)
+            await grp_cancel.callback(grp_cancel_inter)
+            assert grp_cancel_inter.response.deferred is True
+            assert edit_view2.cancelled is False
+            assert edit_view2.is_finished() is False
+
+            # 3. !group add with mix of existing & new members only lists newly added member in audit notice
+            ch_log.sent.clear()
+            ctx_add_mix = FakeContext("!group add japan jaga,tom", guild=guild, channel=ch_pay, author_id=100)
+            await handle_group_command(bot, ctx_add_mix, runtime, repo)
+            assert len(ch_log.sent) == 1
+            assert "added member(s) tom " in ch_log.sent[-1]["content"]
+            assert "jaga,tom" not in ch_log.sent[-1]["content"]
+
+            # !group add with only already-existing members notes no new members added
+            ctx_add_dup = FakeContext("!group add japan jaga,tom", guild=guild, channel=ch_pay, author_id=100)
+            await handle_group_command(bot, ctx_add_dup, runtime, repo)
+            assert "no new members added" in ch_log.sent[-1]["content"].lower()
+        finally:
+            runtime.stop_worker()
+
+    asyncio.run(run())
+

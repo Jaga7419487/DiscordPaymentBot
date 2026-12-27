@@ -498,6 +498,8 @@ class FirebaseManager:
         payload = dict(updates)
         for member in remove_members:
             payload[f"balances.{member}"] = firestore.DELETE_FIELD
+        if not payload:
+            return
         self.guild_ledgers_ref(guild_id).document(ledger_id).update(payload)
 
     def delete_guild_ledger(self, guild_id: str, ledger_id: str) -> None:

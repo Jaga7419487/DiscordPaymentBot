@@ -366,6 +366,14 @@ def test_cross_currency_exchange_and_base_currency_defaults(monkeypatch):
     with pytest.raises(ValueError, match="rate"):
         exchange_currency("HKD", 10.0, to_cur="JPY")
 
+    class NullRatesResp:
+        def json(self):
+            return {"rates": None}
+
+    monkeypatch.setattr("payment.currency.requests.get", lambda *a, **kw: NullRatesResp())
+    with pytest.raises(ValueError, match="rate"):
+        exchange_currency("HKD", 10.0, to_cur="JPY")
+
     draft = parse_payment_cmd(["jaga", "owe", "larry", "500"], ["jaga", "larry"], base_currency="JPY")
     assert draft.currency == "JPY"
     assert parse_optional_args(["sc", "ramen"], base_currency="JPY") == (True, "JPY", "ramen")

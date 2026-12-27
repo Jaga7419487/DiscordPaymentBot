@@ -155,6 +155,21 @@ def _set_channel_select_default(select: Any, channel_id: int | None) -> None:
         select.default_values = _make_channel_default_values(channel_id)
 
 
+async def _defer_if_busy(view: Any, interaction: discord.Interaction) -> bool:
+    if (
+        getattr(view, "_submitting", False)
+        or getattr(view, "saved", False)
+        or getattr(view, "cancelled", False)
+    ):
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.defer()
+            except Exception:
+                logger.exception("Failed to defer interaction while SetupView is busy")
+        return True
+    return False
+
+
 class _PaymentChannelSelect(discord.ui.ChannelSelect):
     def __init__(self, default_channel_id: int | None = None) -> None:
         kwargs: dict[str, Any] = {
@@ -170,6 +185,8 @@ class _PaymentChannelSelect(discord.ui.ChannelSelect):
         super().__init__(**kwargs)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         if self.values:
             self.view.payment_channel_id = int(self.values[0].id)
             _set_channel_select_default(self, self.view.payment_channel_id)
@@ -199,6 +216,8 @@ class _LogChannelSelect(discord.ui.ChannelSelect):
         super().__init__(**kwargs)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         if self.values:
             self.view.log_channel_id = int(self.values[0].id)
         else:
@@ -220,6 +239,8 @@ class _QuickAddUserSelect(discord.ui.UserSelect):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.selected_members = list(self.values)
         self.view.update_embed()
         await interaction.response.defer()
@@ -232,6 +253,8 @@ class _BaseCurrencyButton(discord.ui.Button):
         super().__init__(label="Base Currency", row=3)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         if self.view.currency_locked:
             await interaction.response.send_message(
                 "Base currency cannot be changed while any server balance is non-zero.",
@@ -254,6 +277,8 @@ class _SameAsPaymentButton(discord.ui.Button):
         super().__init__(label="Same as Payment Ch", row=3)
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.log_channel_id = self.view.payment_channel_id
         _set_channel_select_default(self.view.log_select, self.view.log_channel_id)
         self.view.update_embed()
@@ -358,6 +383,8 @@ class _CancelSetupButton(discord.ui.Button):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
+        if await _defer_if_busy(self.view, interaction):
+            return
         self.view.cancelled = True
         for child in self.view.children:
             child.disabled = True

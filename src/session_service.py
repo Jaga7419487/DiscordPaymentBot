@@ -386,9 +386,9 @@ def _resolve_payment_pipeline(
         return PaymentPipeline.from_payment_ops(
             payment_ops, task_tracker=track_background_task
         )
-    from payment.payment_logic import get_default_pipeline
-
-    return get_default_pipeline()
+    raise RuntimeError(
+        "Either payment_pipeline or payment_ops must be provided for legacy submission."
+    )
 
 
 def _parse_optional_int(value: Any) -> int | None:
@@ -418,6 +418,11 @@ async def submit_session(
     if not isinstance(raw_session_id, str) or not raw_session_id.strip():
         raise SplitValidationError("sessionId is required.")
     session_id = raw_session_id.strip()
+
+    if runtime_manager is None and payment_pipeline is None and payment_ops is None:
+        from payment.payment_logic import get_runtime_manager
+
+        runtime_manager = get_runtime_manager()
 
     legacy_pipeline = (
         _resolve_payment_pipeline(payment_pipeline, payment_ops)
@@ -467,6 +472,8 @@ async def submit_session(
 
             session_scopes = session_doc.get("scopes")
             if session_scopes is not None:
+                if not isinstance(session_scopes, list):
+                    raise SplitValidationError("Session scopes metadata is malformed.")
                 allowed_ledger_ids = {
                     s.get("ledgerId")
                     for s in session_scopes
@@ -493,7 +500,7 @@ async def submit_session(
                     "The selected group no longer exists. Please choose another scope or start a new session."
                 )
 
-            if not ledger.is_main and discord_info.get("userId") is not None:
+            if not ledger.is_main:
                 uploader_name = guild_state.get_username_by_discord_id(
                     discord_info.get("userId")
                 )
@@ -512,7 +519,7 @@ async def submit_session(
             is_main = bool(ledger.is_main)
             pipeline = PaymentPipeline(
                 ledger,
-                runtime_manager._get_repo(),
+                runtime_manager.repo,
                 task_tracker=track_background_task,
             )
             fx_fn = exchange_currency
@@ -531,7 +538,7 @@ async def submit_session(
                 "payment"
                 if reply_channel_id == scope.main_payment_channel_id
                 or reply_channel_id in scope.group_payment_channel_ids
-                else str(reply_channel_id)
+                else "others"
             )
             meta_guild_id = scope.guild_id
             meta_log_channel_id = scope.log_channel_id

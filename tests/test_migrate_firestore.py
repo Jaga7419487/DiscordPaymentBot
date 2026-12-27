@@ -164,8 +164,9 @@ def test_importing_migrate_script_has_no_side_effects(tmp_path):
         env.pop(var, None)
     env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{REPO_ROOT / 'src'}"
     script = (
-        "import firebase_admin\n"
+        "import threading, firebase_admin\n"
         "import scripts.migrate_firestore as m\n"
+        "assert threading.active_count() == 1\n"
         "assert not firebase_admin._apps\n"
         "assert isinstance(m.LEGACY_USER_MAPPING, dict)\n"
         "assert len(m.LEGACY_USER_MAPPING) == 10\n"
@@ -501,3 +502,84 @@ def test_cli_main_dry_run_apply_and_custom_user_mapping(monkeypatch, tmp_path, c
     assert rc == 1
     err = capsys.readouterr().err
     assert "already exists" in err.lower()
+
+
+def test_cli_explicit_dry_run_flag_and_pre_init_validation(monkeypatch, capsys):
+    import scripts.migrate_firestore as mod
+
+    db = _seed_legacy_db()
+    init_calls = 0
+
+    def counting_init():
+        nonlocal init_calls
+        init_calls += 1
+        return db
+
+    monkeypatch.setattr(mod, "_init_firestore_client", counting_init)
+
+    # Explicit --dry-run succeeds with zero writes
+    rc = mod.main(
+        [
+            "--guild-id",
+            "g1",
+            "--payment-channel-id",
+            "1001",
+            "--log-channel-id",
+            "1002",
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    assert init_calls == 1
+    assert db.write_count == 0
+    assert "DRY RUN" in capsys.readouterr().out.upper()
+
+    # Mutually exclusive --dry-run and --apply rejected by argparse
+    with pytest.raises(SystemExit) as exc_info:
+        mod.parse_args(
+            [
+                "--guild-id",
+                "g1",
+                "--payment-channel-id",
+                "1001",
+                "--log-channel-id",
+                "1002",
+                "--dry-run",
+                "--apply",
+            ]
+        )
+    assert exc_info.value.code == 2
+
+    # Invalid --base-currency fails fast BEFORE _init_firestore_client() is called
+    init_calls = 0
+    rc_bad_cur = mod.main(
+        [
+            "--guild-id",
+            "g1",
+            "--payment-channel-id",
+            "1001",
+            "--log-channel-id",
+            "1002",
+            "--base-currency",
+            "NOTACURRENCY",
+        ]
+    )
+    assert rc_bad_cur == 1
+    assert init_calls == 0
+    assert "unsupported base currency" in capsys.readouterr().err.lower()
+
+    # Empty/whitespace --guild-id fails fast BEFORE _init_firestore_client() is called
+    rc_bad_gid = mod.main(
+        [
+            "--guild-id",
+            "   ",
+            "--payment-channel-id",
+            "1001",
+            "--log-channel-id",
+            "1002",
+        ]
+    )
+    assert rc_bad_gid == 1
+    assert init_calls == 0
+    assert "guild_id" in capsys.readouterr().err.lower()
+

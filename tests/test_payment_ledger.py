@@ -300,3 +300,50 @@ def test_ledger_load_with_guild_id_uses_get_guild_ledger():
     assert missing_ledger.refetch() == {}
     assert missing_repo.calls == [("12345", "deleted")]
 
+
+def test_ledger_mutation_version_expected_version_and_atomic_member_updates():
+    ts = datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc)
+    ledger = PaymentLedger(initial_records={"jaga": 0.0, "larry": 0.0})
+    assert ledger.mutation_version == 0
+
+    ledger.add_members(["tom", "jaga"])  # jaga already exists, tom is new
+    assert ledger.mutation_version == 1
+    assert ledger.records == {"jaga": 0.0, "larry": 0.0, "tom": 0.0}
+
+    # Apply transfer increments version
+    ledger.apply_transfer("larry", "jaga", 25.0, ts)
+    v_after_transfer = ledger.mutation_version
+    assert v_after_transfer == 2
+
+    # Stale expected_version must NOT overwrite balances
+    assert ledger.replace_records({"jaga": 0.0, "larry": 0.0, "tom": 0.0}, expected_version=1) is False
+    assert ledger.records == {"jaga": 25.0, "larry": -25.0, "tom": 0.0}
+
+    # Matching expected_version succeeds
+    assert (
+        ledger.replace_records({"jaga": 30.0, "larry": -30.0, "tom": 0.0}, expected_version=v_after_transfer)
+        is True
+    )
+    assert ledger.records == {"jaga": 30.0, "larry": -30.0, "tom": 0.0}
+
+    # remove_members removes tom without touching jaga/larry and bumps mutation_version
+    ledger.remove_members(["tom"])
+    assert ledger.mutation_version == v_after_transfer + 1
+    assert ledger.records == {"jaga": 30.0, "larry": -30.0}
+
+
+def test_ledger_load_handles_null_balances_cleanly():
+    class NullBalancesRepo:
+        def get_guild_ledger(self, guild_id, ledger_id):
+            return {"name": "server", "balances": None}
+
+    ledger = PaymentLedger(
+        repo=NullBalancesRepo(),
+        initial_records={"jaga": 10.0},
+        guild_id="g1",
+        ledger_id="main",
+    )
+    assert ledger.load() == {}
+    assert ledger.records == {}
+
+
