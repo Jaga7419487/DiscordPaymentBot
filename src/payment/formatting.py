@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
-from constants import UNIFIED_CURRENCY, USER_MAPPING
+from constants import UNIFIED_CURRENCY
 from payment.models import AppliedPayment
 from utils import B, I, get_mapped_name
 
@@ -16,10 +16,15 @@ def build_reason_text(reason: str) -> str:
     return ""
 
 
-def build_currency_text(currency: str, exchange_rate: float) -> str:
-    """Format exchange-rate provenance when currency differs from the unified currency."""
-    if currency != UNIFIED_CURRENCY:
-        return f" [{currency}(1) -> {UNIFIED_CURRENCY}({exchange_rate})]"
+def build_currency_text(
+    currency: str,
+    exchange_rate: float,
+    *,
+    base_currency: str = UNIFIED_CURRENCY,
+) -> str:
+    """Format exchange-rate provenance when currency differs from the ledger base currency."""
+    if currency != base_currency:
+        return f" [{currency}(1) -> {base_currency}({exchange_rate})]"
     return ""
 
 
@@ -43,10 +48,15 @@ def record_to_text(
 def format_balance_summary(
     payment_records: Mapping[str, float],
     author_id: int | None = None,
+    *,
+    user_discord_map: Mapping[str, str | None] | None = None,
+    title: str | None = None,
+    base_currency: str = UNIFIED_CURRENCY,
 ) -> str:
     """Format all user payment balances, highlighting the requesting author if mapped."""
+    del base_currency  # Reserved for currency-aware display callers; header carries currency.
     total = 0.0
-    mapped_name = get_mapped_name(author_id)
+    mapped_name = get_mapped_name(author_id, user_discord_map)
 
     zero_items: list[str] = []
     take_money_items: list[tuple[float, str]] = []
@@ -85,31 +95,47 @@ def format_balance_summary(
     take_money = take_money + "\n" if take_money else take_money
     need_pay = need_pay + "\n" if need_pay else need_pay
 
+    header = f"### {title}\n" if title else ""
+    body = zero + take_money + need_pay
+
     if round(total, 5) != 0:
-        return f"Error in records! Sum of payments is not zero: {total}\n{zero + take_money + need_pay}"
+        return f"{header}Error in records! Sum of payments is not zero: {total}\n{body}"
 
-    return (zero + take_money + need_pay) or "Error! No payment records found"
+    if not body:
+        return f"{header}Error! No payment records found"
+
+    return f"{header}{body}"
 
 
-def _build_mentions(applied: Sequence[AppliedPayment]) -> str:
+def _build_mentions(
+    applied: Sequence[AppliedPayment],
+    user_discord_map: Mapping[str, str | None] | None = None,
+) -> str:
+    mapping = user_discord_map or {}
     mentioned_ids: list[str] = []
     seen_ids: set[str] = set()
     for item in applied:
         for user_name in item.payers.split(",") + item.payees.split(","):
-            uid = USER_MAPPING.get(user_name)
-            if uid and uid not in seen_ids:
-                seen_ids.add(uid)
-                mentioned_ids.append(uid)
+            uid = mapping.get(user_name)
+            if uid is not None and str(uid):
+                uid_str = str(uid)
+                if uid_str not in seen_ids:
+                    seen_ids.add(uid_str)
+                    mentioned_ids.append(uid_str)
     if not mentioned_ids:
         return ""
     return "\n-# " + " ".join(f"<@{uid}>" for uid in mentioned_ids)
 
 
-def format_confirmation(applied: Sequence[AppliedPayment]) -> str:
+def format_confirmation(
+    applied: Sequence[AppliedPayment],
+    *,
+    user_discord_map: Mapping[str, str | None] | None = None,
+) -> str:
     """Format the Discord confirmation text for one or more applied payments."""
     if not applied:
         return ""
-    mentions = _build_mentions(applied)
+    mentions = _build_mentions(applied, user_discord_map=user_discord_map)
     if len(applied) == 1:
         item = applied[0]
         return f"`{item.log_content}`{mentions}\n-# Updated records:\n{item.update}"

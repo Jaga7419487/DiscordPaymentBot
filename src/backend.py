@@ -40,6 +40,11 @@ async def lifespan(target_app: FastAPI):
 
     # Shutdown code here
     logger.info("FastAPI is shutting down!")
+    runtime_manager = getattr(target_app.state, "runtime_manager", None)
+    if runtime_manager is not None:
+        stop_worker = getattr(runtime_manager, "stop_worker", None)
+        if callable(stop_worker):
+            stop_worker()
     ledger = getattr(target_app.state, "ledger", None)
     if ledger is not None:
         stop_worker = getattr(ledger, "stop_worker", None)
@@ -79,6 +84,7 @@ def configure_app(
     payment_ops=None,
     payment_pipeline=None,
     ledger=None,
+    runtime_manager=None,
     frontend_dir: Path | str | None = None,
 ) -> FastAPI:
     """Configure app dependencies and static directory (used for test injection)."""
@@ -91,6 +97,7 @@ def configure_app(
     target_app.state.payment_ops = payment_ops
     target_app.state.payment_pipeline = payment_pipeline
     target_app.state.ledger = ledger
+    target_app.state.runtime_manager = runtime_manager
     target_app.state.frontend_dir = resolved_frontend
     _mount_static(target_app, resolved_frontend)
     return target_app
@@ -225,6 +232,7 @@ async def submit_session_endpoint(
     bot = getattr(request.app.state, "bot", None)
     payment_ops = getattr(request.app.state, "payment_ops", None)
     payment_pipeline = getattr(request.app.state, "payment_pipeline", None)
+    runtime_manager = getattr(request.app.state, "runtime_manager", None)
     try:
         return await submit_session(
             body=body,
@@ -233,6 +241,7 @@ async def submit_session_endpoint(
             event_bus=event_bus,
             payment_ops=payment_ops,
             payment_pipeline=payment_pipeline,
+            runtime_manager=runtime_manager,
         )
     except SplitValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -246,12 +255,16 @@ async def submit_session_endpoint(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
-async def start_fastapi(bot=None, *, ledger=None, payment_pipeline=None):
+async def start_fastapi(
+    bot=None, *, ledger=None, payment_pipeline=None, runtime_manager=None
+):
     app.state.bot = bot
     if ledger is not None:
         app.state.ledger = ledger
     if payment_pipeline is not None:
         app.state.payment_pipeline = payment_pipeline
+    if runtime_manager is not None:
+        app.state.runtime_manager = runtime_manager
     config = uvicorn.Config(
         app, host="0.0.0.0", port=8000, log_level="info", loop="asyncio"
     )

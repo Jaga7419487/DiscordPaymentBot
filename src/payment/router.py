@@ -29,6 +29,31 @@ def classify(
     return "ui"
 
 
+def extract_group_flag(content: str) -> tuple[str | None, str, str | None]:
+    """Extract an optional leading `-g <target>` flag on line 1 after `!pm`.
+
+    Returns `(target, stripped_content, error)`.
+    """
+    lines = content.split("\n", 1)
+    first_line = lines[0]
+    rest = lines[1] if len(lines) > 1 else None
+    tokens = first_line.split()
+    if len(tokens) >= 2 and tokens[0].lower() == "!pm" and tokens[1].lower() == "-g":
+        if len(tokens) < 3:
+            return (
+                None,
+                content,
+                "Please specify a group name after -g (e.g. -g japan or -g server).",
+            )
+        target = tokens[2].lower()
+        new_first_line = " ".join([tokens[0], *tokens[3:]])
+        stripped_content = (
+            f"{new_first_line}\n{rest}" if rest is not None else new_first_line
+        )
+        return target, stripped_content, None
+    return None, content, None
+
+
 def extract_title_hint(content: str) -> str:
     """Extract the optional title hint following `!pm`."""
     parts = content.split(maxsplit=1)

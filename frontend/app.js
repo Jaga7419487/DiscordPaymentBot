@@ -1,7 +1,12 @@
-import { computeClientSplit, parsePriceInput, roundAmount } from "./math.js";
+import {
+  applyScopeChange,
+  computeClientSplit,
+  parsePriceInput,
+  roundAmount,
+} from "./math.js";
 
 const POLL_INTERVAL_MS = 2500;
-const UNIFIED_CURRENCY = "HKD";
+const FALLBACK_CURRENCY = "HKD";
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 5;
 const ZOOM_STEP = 1.35;
@@ -34,6 +39,7 @@ const dom = {
   submittedWarningText: document.getElementById("submitted-warning-text"),
   submittedMeta: document.getElementById("submitted-meta"),
   submittedFxNote: document.getElementById("submitted-fx-note"),
+  submittedRecordsTitle: document.getElementById("submitted-records-title"),
   submittedTotal: document.getElementById("submitted-total"),
   submittedRecords: document.getElementById("submitted-records"),
 
@@ -45,12 +51,15 @@ const dom = {
   submitErrorText: document.getElementById("submit-error-text"),
   dismissSubmitErrorBtn: document.getElementById("dismiss-submit-error"),
 
+  scopeField: document.getElementById("scope-field"),
+  scopeSelect: document.getElementById("scope-select"),
   payerPills: document.getElementById("payer-pills"),
   titleInput: document.getElementById("title-input"),
   currencySelect: document.getElementById("currency-select"),
   scToggle: document.getElementById("sc-toggle"),
   fxNote: document.getElementById("fx-note"),
   fxCurrencyCode: document.getElementById("fx-currency-code"),
+  fxTargetCurrency: document.getElementById("fx-target-currency"),
 
   itemsCount: document.getElementById("items-count"),
   itemsList: document.getElementById("items-list"),
@@ -77,11 +86,14 @@ let nextItemUid = 1;
 const state = {
   sessionId: null,
   session: null,
+  scopes: [],
+  ledgerId: "main",
+  unifiedCurrency: FALLBACK_CURRENCY,
   users: [],
-  supportedCurrencies: [UNIFIED_CURRENCY],
+  supportedCurrencies: [FALLBACK_CURRENCY],
   payer: "",
   title: "",
-  currency: UNIFIED_CURRENCY,
+  currency: FALLBACK_CURRENCY,
   serviceCharge: false,
   items: [],
   editorHydrated: false,
@@ -672,14 +684,46 @@ function applySessionSnapshot(session) {
 }
 
 function hydrateEditorFromSession(session) {
-  state.users = Array.isArray(session.users) ? [...session.users] : [];
+  const rawScopes = Array.isArray(session.scopes)
+    ? session.scopes.filter(
+        (scope) =>
+          scope && typeof scope === "object" && typeof scope.ledgerId === "string"
+      )
+    : [];
+  state.scopes = rawScopes;
+
+  let defaultPayer = session.defaultPayer;
+  if (state.scopes.length > 0) {
+    const activeScope =
+      state.scopes.find((scope) => scope.ledgerId === session.defaultLedgerId) ||
+      state.scopes[0];
+    state.ledgerId = activeScope.ledgerId;
+    state.users = Array.isArray(activeScope.users)
+      ? [...activeScope.users]
+      : Array.isArray(session.users)
+        ? [...session.users]
+        : [];
+    const scopeCur =
+      typeof activeScope.baseCurrency === "string"
+        ? activeScope.baseCurrency.trim().toUpperCase()
+        : "";
+    state.unifiedCurrency = scopeCur || FALLBACK_CURRENCY;
+    defaultPayer = activeScope.defaultPayer ?? session.defaultPayer;
+  } else {
+    state.ledgerId =
+      typeof session.defaultLedgerId === "string" && session.defaultLedgerId.trim()
+        ? session.defaultLedgerId.trim()
+        : "main";
+    state.users = Array.isArray(session.users) ? [...session.users] : [];
+    state.unifiedCurrency = FALLBACK_CURRENCY;
+  }
+
   state.supportedCurrencies =
     Array.isArray(session.supportedCurrencies) &&
     session.supportedCurrencies.length > 0
       ? [...session.supportedCurrencies]
-      : [UNIFIED_CURRENCY];
+      : [state.unifiedCurrency];
 
-  const defaultPayer = session.defaultPayer;
   state.payer =
     typeof defaultPayer === "string" && state.users.includes(defaultPayer)
       ? defaultPayer
@@ -700,8 +744,8 @@ function hydrateEditorFromSession(session) {
       : "";
   state.currency = state.supportedCurrencies.includes(payloadCurrency)
     ? payloadCurrency
-    : state.supportedCurrencies.includes(UNIFIED_CURRENCY)
-      ? UNIFIED_CURRENCY
+    : state.supportedCurrencies.includes(state.unifiedCurrency)
+      ? state.unifiedCurrency
       : state.supportedCurrencies[0];
 
   state.serviceCharge = Boolean(payload?.serviceChargeDetected);
@@ -722,6 +766,7 @@ function hydrateEditorFromSession(session) {
     state.items = [createItemRow()];
   }
 
+  renderScopeSelect();
   renderPayerPills();
   renderCurrencySelect();
   dom.titleInput.value = state.title;
@@ -731,6 +776,28 @@ function hydrateEditorFromSession(session) {
 }
 
 /* ---------- Metadata Rendering ---------- */
+
+function renderScopeSelect() {
+  dom.scopeSelect.replaceChildren();
+  if (state.scopes.length <= 1) {
+    dom.scopeField.hidden = true;
+    return;
+  }
+  for (const scope of state.scopes) {
+    const opt = document.createElement("option");
+    opt.value = scope.ledgerId;
+    const labelName = scope.isMain ? "Server" : scope.name || scope.ledgerId;
+    const baseCur = (
+      typeof scope.baseCurrency === "string" && scope.baseCurrency.trim()
+        ? scope.baseCurrency.trim()
+        : FALLBACK_CURRENCY
+    ).toUpperCase();
+    opt.textContent = `${labelName} (${baseCur})`;
+    dom.scopeSelect.appendChild(opt);
+  }
+  dom.scopeSelect.value = state.ledgerId;
+  dom.scopeField.hidden = false;
+}
 
 function renderPayerPills() {
   dom.payerPills.replaceChildren();
@@ -785,10 +852,11 @@ function updateServiceChargeButton() {
 }
 
 function updateFxNote() {
-  const isForeign = state.currency !== UNIFIED_CURRENCY;
+  const isForeign = state.currency !== state.unifiedCurrency;
   dom.fxNote.hidden = !isForeign;
   if (isForeign) {
     dom.fxCurrencyCode.textContent = state.currency;
+    dom.fxTargetCurrency.textContent = state.unifiedCurrency;
   }
 }
 
@@ -1123,11 +1191,11 @@ function recomputeAndRenderSummary() {
   renderBreakdownList(dom.drawerBreakdownList, split);
 
   const fxHint =
-    state.currency !== UNIFIED_CURRENCY
-      ? `${state.currency} → HKD on submit`
+    state.currency !== state.unifiedCurrency
+      ? `${state.currency} → ${state.unifiedCurrency} on submit`
       : state.serviceCharge
         ? "Includes +10% service charge"
-        : "HKD";
+        : state.unifiedCurrency;
 
   dom.desktopBreakdownMeta.textContent =
     split.debtors.length > 0 && state.payer
@@ -1154,16 +1222,17 @@ function recomputeAndRenderSummary() {
       split.itemErrors.size === 1
         ? "1 item needs price or owner"
         : `${split.itemErrors.size} items need price or owner`;
-  } else if (state.currency !== UNIFIED_CURRENCY) {
-    dom.summarySecondary.textContent = `Converts ${state.currency} → HKD on submit`;
+  } else if (state.currency !== state.unifiedCurrency) {
+    dom.summarySecondary.textContent = `Converts ${state.currency} → ${state.unifiedCurrency} on submit`;
   } else if (state.serviceCharge) {
     dom.summarySecondary.textContent = "Includes +10% service charge · Tap for details";
   } else {
     dom.summarySecondary.textContent = "Tap for per-person breakdown";
   }
 
-  // Submit button state
+  // Submit button & scope control state
   const isBusy = state.submitting || state.session?.status === "SUBMITTING";
+  dom.scopeSelect.disabled = isBusy;
   dom.submitBtn.disabled = isBusy || !split.ok;
   dom.submitSpinner.hidden = !isBusy;
   dom.submitBtnLabel.textContent = isBusy ? "Submitting…" : "Submit";
@@ -1189,9 +1258,20 @@ function renderSubmittedView(session) {
   const records = Array.isArray(result.records) ? result.records : [];
   const payer = result.payer || "payer";
   const title = result.title || "Receipt split";
-  const currency = result.currency || UNIFIED_CURRENCY;
+  const baseCurrency =
+    (typeof result.baseCurrency === "string" &&
+      result.baseCurrency.trim().toUpperCase()) ||
+    state.unifiedCurrency ||
+    FALLBACK_CURRENCY;
+  const currency = result.currency || baseCurrency;
   const exchangeRate = result.exchangeRate;
   const serviceCharge = Boolean(result.serviceCharge);
+  const ledgerId =
+    typeof result.ledgerId === "string" && result.ledgerId.trim()
+      ? result.ledgerId.trim()
+      : "main";
+  const ledgerName =
+    typeof result.ledgerName === "string" ? result.ledgerName.trim() : "";
 
   if (session.warning) {
     dom.submittedWarningText.textContent = session.warning;
@@ -1201,11 +1281,11 @@ function renderSubmittedView(session) {
   }
 
   dom.submittedMeta.replaceChildren();
-  const chips = [
-    `Title: ${title}`,
-    `Paid by: ${payer}`,
-    `Currency: ${currency}`,
-  ];
+  const chips = [];
+  if (ledgerId !== "main" && ledgerName) {
+    chips.push(`Group: ${ledgerName}`);
+  }
+  chips.push(`Title: ${title}`, `Paid by: ${payer}`, `Currency: ${currency}`);
   if (serviceCharge) {
     chips.push("+10% Service Charge");
   }
@@ -1216,18 +1296,20 @@ function renderSubmittedView(session) {
     dom.submittedMeta.appendChild(chip);
   }
 
-  if (currency !== UNIFIED_CURRENCY && typeof exchangeRate === "number") {
-    dom.submittedFxNote.textContent = `Converted from ${currency} to ${UNIFIED_CURRENCY} (1 ${currency} = ${exchangeRate} ${UNIFIED_CURRENCY}).`;
+  if (currency !== baseCurrency && typeof exchangeRate === "number") {
+    dom.submittedFxNote.textContent = `Converted from ${currency} to ${baseCurrency} (1 ${currency} = ${exchangeRate} ${baseCurrency}).`;
     dom.submittedFxNote.hidden = false;
   } else {
     dom.submittedFxNote.hidden = true;
   }
 
-  const totalHkd = roundAmount(
+  dom.submittedRecordsTitle.textContent = `Recorded amounts (${baseCurrency})`;
+
+  const totalBase = roundAmount(
     records.reduce((sum, rec) => sum + (Number(rec.amount) || 0), 0),
     3
   );
-  dom.submittedTotal.textContent = `Total ${UNIFIED_CURRENCY} ${formatMoney(totalHkd)}`;
+  dom.submittedTotal.textContent = `Total ${baseCurrency} ${formatMoney(totalBase)}`;
 
   dom.submittedRecords.replaceChildren();
   if (records.length === 0) {
@@ -1251,7 +1333,7 @@ function renderSubmittedView(session) {
 
       const amt = document.createElement("span");
       amt.className = "breakdown-amount";
-      amt.textContent = `${UNIFIED_CURRENCY} ${formatMoney(Number(rec.amount) || 0)}`;
+      amt.textContent = `${baseCurrency} ${formatMoney(Number(rec.amount) || 0)}`;
 
       rowEl.append(left, amt);
       dom.submittedRecords.appendChild(rowEl);
@@ -1283,6 +1365,7 @@ async function handleSubmit() {
 
   const requestBody = {
     sessionId: state.sessionId,
+    ledgerId: state.ledgerId,
     payer: state.payer,
     title: state.title.trim(),
     currency: state.currency,
@@ -1360,6 +1443,33 @@ async function handleSubmit() {
 /* ---------- Event Wiring & Boot ---------- */
 
 function initFormControls() {
+  dom.scopeSelect.addEventListener("change", () => {
+    if (state.submitting) {
+      dom.scopeSelect.value = state.ledgerId;
+      return;
+    }
+    const nextScope = state.scopes.find(
+      (scope) => scope.ledgerId === dom.scopeSelect.value
+    );
+    if (!nextScope) {
+      return;
+    }
+    const updated = applyScopeChange({
+      scope: nextScope,
+      currentPayer: state.payer,
+      items: state.items,
+    });
+    state.ledgerId = updated.ledgerId;
+    state.users = updated.users;
+    state.unifiedCurrency = updated.unifiedCurrency;
+    state.payer = updated.payer;
+    state.items = updated.items;
+
+    renderPayerPills();
+    updateFxNote();
+    renderAllItems();
+  });
+
   dom.titleInput.addEventListener("input", () => {
     state.title = dom.titleInput.value;
   });

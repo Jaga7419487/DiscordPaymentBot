@@ -13,3 +13,4 @@ keys/
 test/
 
 *.json
+!firestore.indexes.json

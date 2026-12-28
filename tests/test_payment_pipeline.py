@@ -246,6 +246,8 @@ def _make_ledger(initial: dict[str, float] | None = None) -> PaymentLedger:
     return PaymentLedger(
         repo=SimpleNamespace(),
         initial_records=initial or {"jaga": 0.0, "larry": 0.0, "741": 0.0},
+        payment_channel_id=PAYMENT_CHANNEL_ID,
+        log_channel_id=LOG_CHANNEL_ID,
     )
 
 
@@ -808,6 +810,7 @@ def test_pipeline_pm_warning_reply_before_undo_wait_and_survives_warning_or_undo
         command_text="!pm larry owe jaga 40",
         timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
         source_message_id=303,
+        log_channel_id=LOG_CHANNEL_ID,
     )
     result3 = asyncio.run(
         pipeline3.execute_batch(
@@ -941,6 +944,8 @@ def test_pipeline_non_blocking_web_execute_batch_with_reply_fallback_and_image_e
             allows_edit=False,
             embed_image_url="https://cdn.example/r.png",
             extra_log_fields={"sessionId": "sess-1"},
+            log_channel_id=LOG_CHANNEL_ID,
+            main_payment_channel_id=PAYMENT_CHANNEL_ID,
         )
 
         result = await pipeline.execute_batch(
@@ -1129,6 +1134,7 @@ def test_pipeline_from_payment_ops_dict_and_namespace():
         command_text="!pm larry owe jaga 100 -jpy sc ramen",
         timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
         source_message_id=901,
+        log_channel_id=LOG_CHANNEL_ID,
     )
     asyncio.run(p_dict.execute_batch(prepared, meta, bot=bot, edit_message=edit_msg))
     assert calls["payment"] == [("larry", "jaga", 5.5), ("jaga", "larry", 5.5)]
@@ -1191,6 +1197,7 @@ def test_pipeline_edit_and_non_edit_undo_survive_reply_failure():
         timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
         source_message_id=501,
         allows_edit=True,
+        log_channel_id=LOG_CHANNEL_ID,
     )
     edited_drafts: list[PaymentDraft | None] = []
 
@@ -1268,6 +1275,7 @@ def test_pipeline_on_applied_latches_on_mid_batch_failure_only():
         command_text="!pm batch",
         timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
         source_message_id=600,
+        log_channel_id=LOG_CHANNEL_ID,
     )
     prepared = [
         PreparedPayment(
@@ -1358,3 +1366,598 @@ def test_pipeline_on_applied_latches_on_mid_batch_failure_only():
         )
     assert called_second == 1
     assert ledger_fail_second.records == {"jaga": 30.0, "larry": -30.0, "741": 0.0}
+
+
+class FakeGuildLogStore(FakeLogStore):
+    """Fake log store supporting write_guild_log alongside legacy write_log."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.guild_written: list[dict[str, Any]] = []
+
+    def write_guild_log(
+        self,
+        guild_id: str,
+        log_type: str,
+        channel: str,
+        channel_id: int,
+        entered_by: str,
+        cmd: str,
+        timestamp: datetime,
+        *,
+        ledger_id: str = "main",
+        ledger_name: str = "server",
+        **kwargs: Any,
+    ):
+        if log_type == "payment" and self.fail_write_payment:
+            raise RuntimeError("firestore payment write failed")
+        if log_type == "manage" and self.fail_write_manage:
+            raise RuntimeError("firestore manage write failed")
+        ref = f"guild-log-ref-{len(self.guild_written) + 1}"
+        self.guild_written.append(
+            {
+                "ref": ref,
+                "guild_id": guild_id,
+                "log_type": log_type,
+                "channel": channel,
+                "channel_id": channel_id,
+                "entered_by": entered_by,
+                "cmd": cmd,
+                "timestamp": timestamp,
+                "ledger_id": ledger_id,
+                "ledger_name": ledger_name,
+                "kwargs": copy.deepcopy(kwargs),
+            }
+        )
+        return ref
+
+
+def _make_guild_state_with_japan():
+    from payment.guild_runtime import GuildState
+
+    main_ledger = PaymentLedger(
+        repo=SimpleNamespace(),
+        initial_records={"jaga": 0.0, "larry": 0.0, "tom": 0.0},
+        guild_id="guild-1",
+        ledger_id="main",
+        name="server",
+        is_main=True,
+        base_currency="HKD",
+        payment_channel_id=1001,
+        log_channel_id=2001,
+    )
+    japan_ledger = PaymentLedger(
+        repo=SimpleNamespace(),
+        initial_records={"jaga": 0.0, "larry": 0.0},
+        guild_id="guild-1",
+        ledger_id="grp-japan-uuid",
+        name="japan",
+        is_main=False,
+        base_currency="JPY",
+        payment_channel_id=1002,
+        log_channel_id=2002,
+    )
+    state = GuildState(
+        guild_id="guild-1",
+        active=True,
+        setup_complete=True,
+        users={
+            "jaga": "635760265975169044",
+            "larry": "641546398764105759",
+            "tom": "707067744851329077",
+        },
+        main_ledger=main_ledger,
+        groups={japan_ledger.ledger_id: japan_ledger},
+    )
+    return state, main_ledger, japan_ledger
+
+
+def test_input_view_switch_ledger_prunes_non_members_and_updates_currency():
+    from payment.payment_ui import (
+        AmountModal,
+        InputView,
+        SelectLedger,
+        UndoView,
+        list_to_options,
+    )
+
+    user_map = {
+        "jaga": "635760265975169044",
+        "larry": "641546398764105759",
+        "tom": "707067744851329077",
+    }
+    main_scope = {
+        "ledgerId": "main",
+        "name": "server",
+        "isMain": True,
+        "baseCurrency": "HKD",
+        "users": ["larry", "tom", "jaga"],
+        "defaultPayer": "jaga",
+    }
+    japan_scope = {
+        "ledgerId": "grp-japan-uuid",
+        "name": "japan",
+        "isMain": False,
+        "baseCurrency": "JPY",
+        "users": ["jaga", "larry"],
+        "defaultPayer": "jaga",
+    }
+
+    async def _run():
+        # list_to_options uses user_discord_map to place owner first
+        opts = list_to_options(["larry", "tom", "jaga"], 635760265975169044, user_map)
+        assert [o.value for o in opts] == ["jaga", "larry", "tom"]
+
+        # 1) Select pay_text="jaga,tom", paid_text="larry" on main (HKD), then switch to japan (JPY)
+        view = InputView(
+            635760265975169044,
+            main_scope["users"],
+            pay_text="jaga,tom",
+            owe=True,
+            paid_text="larry",
+            amount="100",
+            service_charge=False,
+            currency="HKD",
+            reason="",
+            user_discord_map=user_map,
+            base_currency="HKD",
+            scopes=[main_scope, japan_scope],
+            ledger_id="main",
+            ledger_name="server",
+            is_main=True,
+        )
+        view.update_description()
+
+        ledger_selects = [c for c in view.children if isinstance(c, SelectLedger)]
+        assert len(ledger_selects) == 1
+        assert ledger_selects[0].row == 4
+        assert "Server · HKD" in (view.embed_text.title or "")
+
+        view.switch_ledger(japan_scope)
+        assert view.ledger_id == "grp-japan-uuid"
+        assert view.ledger_name == "japan"
+        assert view.is_main is False
+        assert view.pay_text == "jaga"
+        assert view.paid_text == "larry"
+        assert view.currency == "JPY"
+        assert view.base_currency == "JPY"
+        assert "japan · JPY" in (view.embed_text.title or "")
+        assert [o.value for o in view.ppl_to_pay_menu.options] == ["jaga", "larry"]
+        assert view.ppl_to_pay_menu.max_values == 2
+        assert [o.value for o in view.person_get_paid_menu.options] == ["jaga", "larry"]
+        assert view.enter_btn.disabled is False
+
+        # AmountModal placeholder syncs to active base_currency
+        modal = AmountModal(
+            view.amount_text, view.reason, view.currency, base_currency=view.base_currency
+        )
+        assert modal.currency_textinput.placeholder == "JPY"
+
+        # 2) Switching when paid_text="tom" (non-member in japan) resets paid_text to "???" and disables enter_btn
+        view2 = InputView(
+            635760265975169044,
+            main_scope["users"],
+            pay_text="jaga",
+            owe=True,
+            paid_text="tom",
+            amount="100",
+            currency="HKD",
+            user_discord_map=user_map,
+            base_currency="HKD",
+            scopes=[main_scope, japan_scope],
+            ledger_id="main",
+            ledger_name="server",
+            is_main=True,
+        )
+        view2.update_description()
+        assert view2.enter_btn.disabled is False
+
+        view2.switch_ledger(japan_scope)
+        assert view2.paid_text == "???"
+        assert view2.enter_btn.disabled is True
+
+        # 3) > 24 custom groups caps SelectLedger at 25 options (main + first 24) and sets footer note
+        many_scopes = [main_scope] + [
+            {
+                "ledgerId": f"grp-{i}",
+                "name": f"trip_{i:02d}",
+                "isMain": False,
+                "baseCurrency": "JPY",
+                "users": ["jaga", "larry"],
+                "defaultPayer": "jaga",
+            }
+            for i in range(26)
+        ]
+        view_many = InputView(
+            635760265975169044,
+            main_scope["users"],
+            user_discord_map=user_map,
+            base_currency="HKD",
+            scopes=many_scopes,
+            ledger_id="main",
+            ledger_name="server",
+            is_main=True,
+        )
+        many_selects = [c for c in view_many.children if isinstance(c, SelectLedger)]
+        assert len(many_selects) == 1
+        assert len(many_selects[0].options) == 25
+        assert many_selects[0].options[0].value == "main"
+        assert view_many.embed_text.footer.text is not None
+        assert "-g" in view_many.embed_text.footer.text
+
+        # 4) UndoView supports custom title kwarg
+        uv = UndoView(
+            635760265975169044,
+            False,
+            "content",
+            title="Payment record successfully updated! [japan · JPY]",
+        )
+        assert uv.embed_text.title == "Payment record successfully updated! [japan · JPY]"
+
+    asyncio.run(_run())
+
+
+def test_run_pm_command_routes_group_flag_and_group_log_channel():
+    guild_state, main_ledger, japan_ledger = _make_guild_state_with_japan()
+    log_store = FakeGuildLogStore()
+    main_pay_ch = FakeChannel(1001)
+    main_log_ch = FakeChannel(2001)
+    japan_pay_ch = FakeChannel(1002)
+    japan_log_ch = FakeChannel(2002)
+    bot = FakeBot(
+        {
+            1001: main_pay_ch,
+            2001: main_log_ch,
+            1002: japan_pay_ch,
+            2002: japan_log_ch,
+        }
+    )
+
+    undo_views: list[ScriptedUndoView] = []
+
+    def make_undo_view(owner_id, show_edit_btn, response_content, *, title=""):
+        v = ScriptedUndoView(owner_id, show_edit_btn, response_content, action="none")
+        if title:
+            v.embed_text.title = title
+        undo_views.append(v)
+        return v
+
+    pipeline = PaymentPipeline(
+        main_ledger,
+        log_store,
+        exchange_fn=lambda cur, amt, *, to_cur="HKD": (amt, 1.0),
+        undo_view_cls=make_undo_view,
+    )
+    ctx = FakeContext(
+        "!pm -g japan larry owe jaga 500 ramen",
+        channel=main_pay_ch,
+        msg_id=314159,
+    )
+
+    asyncio.run(pipeline.run_pm_command(bot, ctx, guild_state=guild_state))
+
+    # japan ledger mutated; main ledger completely untouched
+    assert japan_ledger.records == {"jaga": 500.0, "larry": -500.0}
+    assert main_ledger.records == {"jaga": 0.0, "larry": 0.0, "tom": 0.0}
+
+    # Audit log posted to japan.log_channel_id (2002), not main.log_channel_id (2001)
+    assert main_log_ch.sent == []
+    assert len(japan_log_ch.sent) == 1
+    assert japan_log_ch.sent[0]["content"] == "[japan] jaga: larry owe jaga $500.0 JPY (ramen)"
+
+    # write_guild_log called with japan metadata & JPY currency
+    assert log_store.written == []
+    assert len(log_store.guild_written) == 1
+    glog = log_store.guild_written[0]
+    assert glog["guild_id"] == "guild-1"
+    assert glog["log_type"] == "payment"
+    assert glog["channel"] == "payment"
+    assert glog["channel_id"] == 1001
+    assert glog["ledger_id"] == japan_ledger.ledger_id
+    assert glog["ledger_name"] == "japan"
+    assert glog["kwargs"]["currency"] == "JPY"
+    assert glog["kwargs"]["amount"] == 500.0
+    assert glog["kwargs"]["payers"] == "larry"
+    assert glog["kwargs"]["payees"] == "jaga"
+
+    # Confirmation title includes [japan · JPY] and mentions resolved via guild_state.users
+    assert len(undo_views) == 1
+    assert undo_views[0].embed_text.title == "Payment record successfully updated! [japan · JPY]"
+    assert "<@641546398764105759>" in undo_views[0].response_content
+    assert "<@635760265975169044>" in undo_views[0].response_content
+
+
+def test_ui_switch_mid_flow_executes_against_selected_group():
+    guild_state, main_ledger, japan_ledger = _make_guild_state_with_japan()
+    log_store = FakeGuildLogStore()
+    main_pay_ch = FakeChannel(1001)
+    main_log_ch = FakeChannel(2001)
+    japan_log_ch = FakeChannel(2002)
+    bot = FakeBot({1001: main_pay_ch, 2001: main_log_ch, 2002: japan_log_ch})
+
+    input_calls: list[dict[str, Any]] = []
+    undo_views: list[ScriptedUndoView] = []
+    japan_balances_before_edit: dict[str, float] = {}
+
+    class SwitchingTwoStepView:
+        def __init__(
+            self,
+            owner_id,
+            record,
+            pay_text="???",
+            owe=True,
+            paid_text="???",
+            amount="0",
+            service_charge=False,
+            currency=None,
+            reason="",
+            *,
+            user_discord_map=None,
+            base_currency="HKD",
+            scopes=None,
+            ledger_id="main",
+            ledger_name="server",
+            is_main=True,
+        ):
+            step = len(input_calls)
+            input_calls.append(
+                {
+                    "record": list(record),
+                    "pay_text": pay_text,
+                    "owe": owe,
+                    "paid_text": paid_text,
+                    "amount": amount,
+                    "currency": currency,
+                    "reason": reason,
+                    "base_currency": base_currency,
+                    "ledger_id": ledger_id,
+                    "ledger_name": ledger_name,
+                    "is_main": is_main,
+                    "scopes": scopes,
+                }
+            )
+            self.embed_text = discord.Embed(title="Payment record", description="")
+            self.message: FakeMessage | None = None
+            if step == 0:
+                # User opens !pm on main, switches SelectLedger to japan, submits payback
+                self.ledger_id = japan_ledger.ledger_id
+                self.pay_text = "jaga"
+                self.owe = False
+                self.paid_text = "larry"
+                self.amount_text = "500"
+                self.service_charge = False
+                self.currency = "JPY"
+                self.reason = "sushi"
+                self.finished = True
+                self.cancelled = False
+            else:
+                # Reopened edit panel cancels
+                self.ledger_id = ledger_id
+                self.pay_text = pay_text
+                self.owe = owe
+                self.paid_text = paid_text
+                self.amount_text = amount
+                self.service_charge = service_charge
+                self.currency = currency or base_currency
+                self.reason = reason
+                self.finished = False
+                self.cancelled = True
+
+        def update_description(self):
+            pass
+
+        async def wait(self):
+            return False
+
+    def on_wait(view: ScriptedUndoView):
+        japan_balances_before_edit.update(japan_ledger.records)
+
+    def make_undo_view(owner_id, show_edit_btn, response_content, *, title=""):
+        v = ScriptedUndoView(
+            owner_id,
+            show_edit_btn,
+            response_content,
+            action="edit",
+            undo_user="jaga",
+            on_wait=on_wait,
+        )
+        if title:
+            v.embed_text.title = title
+        undo_views.append(v)
+        return v
+
+    pipeline = PaymentPipeline(
+        main_ledger,
+        log_store,
+        exchange_fn=lambda cur, amt, *, to_cur="HKD": (amt, 1.0),
+        undo_view_cls=make_undo_view,
+        input_view_cls=SwitchingTwoStepView,
+    )
+    ctx = FakeContext("!pm", channel=main_pay_ch, msg_id=888001)
+    asyncio.run(pipeline.run_pm_command(bot, ctx, guild_state=guild_state))
+
+    # Main ledger stayed untouched; japan ledger was mutated then undone on Edit
+    assert main_ledger.records == {"jaga": 0.0, "larry": 0.0, "tom": 0.0}
+    assert japan_balances_before_edit == {"jaga": 500.0, "larry": -500.0}
+    assert japan_ledger.records == {"jaga": 0.0, "larry": 0.0}
+
+    # Audit log & confirmation routed to japan
+    assert main_log_ch.sent == []
+    assert len(japan_log_ch.sent) == 2
+    assert japan_log_ch.sent[0]["content"] == "[japan] jaga: jaga pay back larry $500.0 JPY (sushi)"
+    assert "__UNDO__" in japan_log_ch.sent[1]["content"]
+    assert undo_views[0].embed_text.title == "Payment record successfully updated! [japan · JPY]"
+
+    # Edit reopened InputView pre-selected on japan with japan's members and JPY base_currency
+    assert len(input_calls) == 2
+    assert input_calls[0]["ledger_id"] == "main"
+    assert input_calls[1]["ledger_id"] == japan_ledger.ledger_id
+    assert input_calls[1]["ledger_name"] == "japan"
+    assert input_calls[1]["is_main"] is False
+    assert input_calls[1]["base_currency"] == "JPY"
+    assert input_calls[1]["record"] == ["jaga", "larry"]
+    assert input_calls[1]["pay_text"] == "jaga"
+    assert input_calls[1]["owe"] is False
+    assert input_calls[1]["paid_text"] == "larry"
+    assert input_calls[1]["amount"] == "500.0"
+
+    # Cross-ledger invalid member submission (non-member "tom" submitted under japan) is blocked
+    class InvalidCrossLedgerView(SwitchingTwoStepView):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.ledger_id = japan_ledger.ledger_id
+            self.pay_text = "tom"
+            self.owe = True
+            self.paid_text = "jaga"
+            self.amount_text = "100"
+            self.currency = "JPY"
+            self.finished = True
+            self.cancelled = False
+
+    pipeline_invalid = PaymentPipeline(
+        main_ledger,
+        FakeGuildLogStore(),
+        exchange_fn=lambda cur, amt, *, to_cur="HKD": (amt, 1.0),
+        undo_view_cls=make_undo_view,
+        input_view_cls=InvalidCrossLedgerView,
+    )
+    ctx_invalid = FakeContext("!pm", channel=main_pay_ch, msg_id=888002)
+    asyncio.run(pipeline_invalid.run_pm_command(bot, ctx_invalid, guild_state=guild_state))
+    assert japan_ledger.records == {"jaga": 0.0, "larry": 0.0}
+    assert any("tom" in str(r["content"]) for r in ctx_invalid.replies)
+
+
+def test_undo_guard_blocks_reversal_when_group_or_user_deleted():
+    import payment.pipeline as pipeline_mod
+
+    # Ensure LOG_CHANNEL_ID is no longer imported in payment.pipeline
+    assert not hasattr(pipeline_mod, "LOG_CHANNEL_ID")
+
+    ledger = PaymentLedger(
+        repo=SimpleNamespace(),
+        initial_records={"jaga": 0.0, "larry": 0.0},
+        guild_id="guild-1",
+        ledger_id="grp-japan-uuid",
+        name="japan",
+        is_main=False,
+        base_currency="JPY",
+    )
+    log_store = FakeGuildLogStore()
+    bot = FakeBot({})
+    edit_msg = FakeMessage(msg_id=700)
+
+    validator_calls: list[tuple[Any, str, list[str]]] = []
+
+    def blocking_validator(guild_id, ledger_id, usernames):
+        validator_calls.append((guild_id, ledger_id, list(usernames)))
+        return None
+
+    pipeline = PaymentPipeline(
+        ledger,
+        log_store,
+        exchange_fn=lambda cur, amt, *, to_cur="HKD": (amt, 1.0),
+        undo_view_cls=lambda o, e, c: ScriptedUndoView(o, e, c, action="undo"),
+    )
+    prepared = [
+        PreparedPayment(
+            draft=PaymentDraft("larry", True, "jaga", 500.0, False, "JPY", "ramen", ledger_id="grp-japan-uuid"),
+            payers="larry",
+            payees="jaga",
+            operation_text="owe",
+            actual_amount=500.0,
+            reason_text=" (ramen)",
+            log_content="[japan] jaga: larry owe jaga $500.0 JPY (ramen)",
+        )
+    ]
+    # Also test log_channel_id=None skips Discord log channel cleanly with zero warnings
+    meta = BatchMetadata(
+        author_id=635760265975169044,
+        author_name="jaga",
+        channel_label="payment",
+        command_text="!pm -g japan larry owe jaga 500 ramen",
+        timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
+        source_message_id=700,
+        guild_id="guild-1",
+        ledger_id="grp-japan-uuid",
+        ledger_name="japan",
+        is_main=False,
+        base_currency="JPY",
+        log_channel_id=None,
+        channel_id=1001,
+    )
+
+    res = asyncio.run(
+        pipeline.execute_batch(
+            prepared,
+            meta,
+            bot=bot,
+            edit_message=edit_msg,
+            wait_for_undo=True,
+            undo_validator=blocking_validator,
+        )
+    )
+
+    assert res.warnings == []
+    assert validator_calls == [("guild-1", "grp-japan-uuid", ["larry", "jaga"])]
+    # Balances stayed mutated (NOT reversed)
+    assert ledger.records == {"jaga": 500.0, "larry": -500.0}
+    # No log cancellation or manage undo log happened
+    assert log_store.updated == []
+    assert [w for w in log_store.guild_written if w["log_type"] == "manage"] == []
+    # Confirmation message got exact refusal reply
+    assert any(
+        "Cannot undo: the group or one of the users no longer exists." in str(r["content"])
+        for r in edit_msg.replies
+    )
+
+
+def test_pm_ui_mode_on_zero_user_ledger_replies_cleanly_without_constructing_input_view():
+    empty_ledger = PaymentLedger(
+        repo=SimpleNamespace(),
+        initial_records={},
+        guild_id="guild-empty",
+        ledger_id="main",
+        name="server",
+        is_main=True,
+        base_currency="HKD",
+        payment_channel_id=PAYMENT_CHANNEL_ID,
+        log_channel_id=LOG_CHANNEL_ID,
+    )
+    log_store = FakeGuildLogStore()
+    payment_ch = FakeChannel(PAYMENT_CHANNEL_ID)
+    bot = FakeBot({PAYMENT_CHANNEL_ID: payment_ch})
+
+    constructed = False
+
+    class ForbiddenInputView:
+        def __init__(self, *args, **kwargs):
+            nonlocal constructed
+            constructed = True
+            raise AssertionError("InputView must not be constructed for a 0-user ledger")
+
+    pipeline = PaymentPipeline(
+        empty_ledger,
+        log_store,
+        input_view_cls=ForbiddenInputView,
+    )
+    ctx = FakeContext("!pm", channel=payment_ch, msg_id=9901)
+    asyncio.run(pipeline.run_pm_command(bot, ctx))
+
+    assert constructed is False
+    assert len(ctx.replies) == 1
+    assert "No registered users in this ledger yet" in ctx.replies[0]["content"]
+    assert "!create" in ctx.replies[0]["content"]
+
+
+def test_input_view_normalizes_currency_argument():
+    async def _run():
+        from payment.payment_ui import InputView
+
+        view = InputView(12345, ["jaga", "larry"], currency="  jpy ", base_currency="HKD")
+        assert view.currency == "JPY"
+        view_blank = InputView(12345, ["jaga", "larry"], currency="   ", base_currency="SGD")
+        assert view_blank.currency == "SGD"
+
+    asyncio.run(_run())
+
+

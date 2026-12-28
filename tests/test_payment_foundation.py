@@ -7,7 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from constants import USER_MAPPING
+TEST_USER_MAPPING = {
+    "jaga": "635760265975169044",
+    "larry": "641546398764105759",
+    "741": "688994217745580067",
+}
 from payment.currency import exchange_currency, process_amount
 from payment.formatting import (
     build_currency_text,
@@ -156,7 +160,11 @@ def test_formatting_helpers_and_confirmation_single_vs_multi():
     )
     assert full_rec == "[2026-12-26 10:30:00] ** Cancelled **jaga: larry owe jaga $50.0 (lunch) [JPY(1) -> HKD(0.05)]"
 
-    summary = format_balance_summary({"jaga": 50.0, "larry": -50.0, "741": 0.0}, author_id=int(USER_MAPPING["jaga"]))
+    summary = format_balance_summary(
+        {"jaga": 50.0, "larry": -50.0, "741": 0.0},
+        author_id=int(TEST_USER_MAPPING["jaga"]),
+        user_discord_map=TEST_USER_MAPPING,
+    )
     assert "> ### **jaga** should receive $*50.0*" in summary
     assert "**741** doesn't need to pay" in summary
     assert "**larry** needs to pay $*50.0*" in summary
@@ -167,24 +175,29 @@ def test_formatting_helpers_and_confirmation_single_vs_multi():
 
     a1 = AppliedPayment(None, "larry", "jaga", "owe", 50.0, "", "jaga: larry owe jaga $50.0", "-# diff1\n")
     a2 = AppliedPayment(None, "741", "jaga", "owe", 20.0, "", "jaga: 741 owe jaga $20.0", "-# diff2\n")
-    single = format_confirmation([a1])
+    single = format_confirmation([a1], user_discord_map=TEST_USER_MAPPING)
     assert "-# Updated records:\n-# diff1\n" in single
-    assert f"<@{USER_MAPPING['larry']}> <@{USER_MAPPING['jaga']}>" in single
+    assert f"<@{TEST_USER_MAPPING['larry']}> <@{TEST_USER_MAPPING['jaga']}>" in single
 
-    multi = format_confirmation([a1, a2])
+    # Without user_discord_map, mentions are omitted
+    single_no_map = format_confirmation([a1])
+    assert "<@" not in single_no_map
+
+    multi = format_confirmation([a1, a2], user_discord_map=TEST_USER_MAPPING)
     assert "-# Updated:\n-# diff1\n" in multi and "-# Updated:\n-# diff2\n" in multi
     # Order-preserving deduplicated mentions: larry, jaga, 741 (jaga appears once)
     mention_line = multi.splitlines()[-1]
-    assert mention_line == f"-# <@{USER_MAPPING['larry']}> <@{USER_MAPPING['jaga']}> <@{USER_MAPPING['741']}>"
+    assert mention_line == f"-# <@{TEST_USER_MAPPING['larry']}> <@{TEST_USER_MAPPING['jaga']}> <@{TEST_USER_MAPPING['741']}>"
 
     swapped = AppliedPayment(None, "741", "jaga,larry", "pay back", 50.0, "", "jaga: jaga,larry pay back 741 $50.0", "-# diff\n")
-    swapped_conf = format_confirmation([swapped])
-    assert f"<@{USER_MAPPING['741']}> <@{USER_MAPPING['jaga']}> <@{USER_MAPPING['larry']}>" in swapped_conf
+    swapped_conf = format_confirmation([swapped], user_discord_map=TEST_USER_MAPPING)
+    assert f"<@{TEST_USER_MAPPING['741']}> <@{TEST_USER_MAPPING['jaga']}> <@{TEST_USER_MAPPING['larry']}>" in swapped_conf
 
 
 def test_models_defaults_and_fields():
     ts = datetime(2026, 12, 26, 10, 0, 0, tzinfo=timezone.utc)
     draft = PaymentDraft("larry", True, "jaga", 25.0, False, "HKD", "coffee")
+    assert draft.ledger_id == "main"
     prepared = PreparedPayment(draft, "larry", "jaga", "owe", 25.0, " (coffee)", "jaga: larry owe jaga $25.0 (coffee)")
     applied = AppliedPayment(draft, "larry", "jaga", "owe", 25.0, " (coffee)", prepared.log_content, "-# diff\n")
     assert applied.log_ref is None
@@ -204,9 +217,170 @@ def test_models_defaults_and_fields():
     assert meta.allows_edit is False
     assert meta.embed_image_url is None
     assert meta.extra_log_fields == {}
+    assert meta.guild_id is None
+    assert meta.ledger_id == "main"
+    assert meta.ledger_name == "server"
+    assert meta.is_main is True
+    assert meta.base_currency == "HKD"
+    assert meta.log_channel_id is None
+    assert meta.channel_id is None
+    assert meta.user_discord_map is None
+    assert meta.main_payment_channel_id is None
+    assert meta.group_payment_channel_ids == ()
 
     exec_result = ExecutionResult(applied=[applied], warnings=[])
     assert exec_result.undo_task is None
+
+
+def test_optional_env_vars_and_clean_import_without_legacy_channel_envs(tmp_path):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    for key in ("PAYMENT_CHANNEL_ID", "LOG_CHANNEL_ID", "BOT_OWNER_ID", "PRIVATE_KEY"):
+        env.pop(key, None)
+    code = (
+        "import threading\n"
+        "import constants, utils, payment.models, payment.formatting, "
+        "payment.currency, payment.parsing, payment.router\n"
+        "assert constants.PAYMENT_CHANNEL_ID is None\n"
+        "assert constants.LOG_CHANNEL_ID is None\n"
+        "assert constants.BOT_OWNER_ID is None\n"
+        "assert constants.FIREBASE_KEY['private_key'] == ''\n"
+        "assert 'server' in constants.RESERVED_GROUP_NAMES\n"
+        "assert len(constants.BOT_INFO_SECTIONS) == 5\n"
+        "assert len(constants.build_help_embed_text()) <= 4096\n"
+        "assert threading.active_count() == 1\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_optional_env_vars_invalid_and_valid_values(tmp_path):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent / "src")
+    env["PAYMENT_CHANNEL_ID"] = "  123456  "
+    env["LOG_CHANNEL_ID"] = "not-an-int"
+    env["BOT_OWNER_ID"] = "   "
+    env.pop("PRIVATE_KEY", None)
+    code = (
+        "import constants\n"
+        "assert constants.PAYMENT_CHANNEL_ID == 123456\n"
+        "assert constants.LOG_CHANNEL_ID is None\n"
+        "assert constants.BOT_OWNER_ID is None\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_utils_validators_channel_to_text_and_sanitize():
+    from utils import (
+        channel_to_text,
+        get_mapped_name,
+        is_valid_group_name,
+        is_valid_identifier,
+        sanitize_bot_username,
+    )
+
+    assert is_valid_identifier("jaga_1-a") is True
+    assert is_valid_identifier("Jaga") is False
+    assert is_valid_identifier("bad.name") is False
+    assert is_valid_identifier("bad/name") is False
+    assert is_valid_identifier("jaga\n") is False
+    assert is_valid_identifier("") is False
+    assert is_valid_identifier("a" * 33) is False
+    assert is_valid_group_name("japan-2026") is True
+    assert is_valid_group_name("server") is False
+    assert is_valid_group_name("main") is False
+    assert is_valid_group_name("delete") is False
+    assert sanitize_bot_username("Alice Tan!", []) == "alice_tan"
+    assert sanitize_bot_username("Alice Tan!", ["alice_tan"]) == "alice_tan_2"
+    assert sanitize_bot_username("Alice Tan!", ["Alice_Tan", "alice_tan_2"]) == "alice_tan_3"
+    assert sanitize_bot_username("!!!", [], fallback_suffix="9876") == "user_9876"
+    assert sanitize_bot_username("a" * 40, ["a" * 32]) == ("a" * 30) + "_2"
+    assert get_mapped_name(635760265975169044, TEST_USER_MAPPING) == "jaga"
+    assert get_mapped_name(635760265975169044, {}) is None
+    assert get_mapped_name("None", {"guest": None}) is None
+    assert channel_to_text(SimpleNamespace(id=10), main_payment_channel_id=10) == "payment"
+    assert channel_to_text(SimpleNamespace(id=20), main_payment_channel_id=10, group_payment_channel_ids=(20,)) == "payment"
+    assert channel_to_text(SimpleNamespace(id=30), main_payment_channel_id=10, group_payment_channel_ids=(20,)) == "others"
+    assert channel_to_text(SimpleNamespace(id=None)) == "others"
+
+
+def test_extract_group_flag_and_classify_preserved():
+    from payment.router import extract_group_flag
+
+    assert extract_group_flag("!pm -g japan Ichiran") == ("japan", "!pm Ichiran", None)
+    assert extract_group_flag("!pm -g Japan\njaga owe larry 500") == ("japan", "!pm\njaga owe larry 500", None)
+    assert extract_group_flag("!pm -g japan larry owe jaga 500 ramen") == ("japan", "!pm larry owe jaga 500 ramen", None)
+    assert extract_group_flag("!pm -g japan") == ("japan", "!pm", None)
+    assert extract_group_flag("!PM -G Japan") == ("japan", "!PM", None)
+    assert extract_group_flag("!pm larry owe jaga 50") == (None, "!pm larry owe jaga 50", None)
+    target, _, err = extract_group_flag("!pm -g")
+    assert target is None and err is not None
+    target_nl, _, err_nl = extract_group_flag("!pm -g\njaga owe larry 500")
+    assert target_nl is None and err_nl is not None
+    assert classify(extract_group_flag("!pm -g japan\njaga owe larry 500")[1]) == "text"
+    assert classify(extract_group_flag("!pm -g japan Ichiran")[1], has_image=True) == "image"
+    assert classify(extract_group_flag("!pm -g japan")[1]) == "ui"
+
+
+def test_cross_currency_exchange_and_base_currency_defaults(monkeypatch):
+    assert exchange_currency("JPY", 500.0, to_cur="JPY") == (500.0, 1.0)
+    assert exchange_currency("jpy", 500.0, to_cur="JPY") == (500.0, 1.0)
+
+    class FakeResp:
+        def json(self):
+            return {"rates": {"HKD": 7.8, "JPY": 156.0, "USD": 1.0}}
+
+    monkeypatch.setattr("payment.currency.requests.get", lambda *a, **kw: FakeResp())
+    converted, rate = exchange_currency("HKD", 10.0, to_cur="JPY")
+    assert rate == 20.0
+    assert converted == pytest.approx(200.0)
+    assert process_amount(10.0, "HKD", True, base_currency="JPY") == (220.0, 20.0)
+
+    class BadResp:
+        def json(self):
+            return {"rates": {"HKD": 0.0, "JPY": 156.0}}
+
+    monkeypatch.setattr("payment.currency.requests.get", lambda *a, **kw: BadResp())
+    with pytest.raises(ValueError, match="rate"):
+        exchange_currency("HKD", 10.0, to_cur="JPY")
+
+    class NanResp:
+        def json(self):
+            return {"rates": {"HKD": float("nan"), "JPY": 156.0}}
+
+    monkeypatch.setattr("payment.currency.requests.get", lambda *a, **kw: NanResp())
+    with pytest.raises(ValueError, match="rate"):
+        exchange_currency("HKD", 10.0, to_cur="JPY")
+
+    class MissingResp:
+        def json(self):
+            return {"rates": {"HKD": 7.8}}
+
+    monkeypatch.setattr("payment.currency.requests.get", lambda *a, **kw: MissingResp())
+    with pytest.raises(ValueError, match="rate"):
+        exchange_currency("HKD", 10.0, to_cur="JPY")
+
+    class NullRatesResp:
+        def json(self):
+            return {"rates": None}
+
+    monkeypatch.setattr("payment.currency.requests.get", lambda *a, **kw: NullRatesResp())
+    with pytest.raises(ValueError, match="rate"):
+        exchange_currency("HKD", 10.0, to_cur="JPY")
+
+    draft = parse_payment_cmd(["jaga", "owe", "larry", "500"], ["jaga", "larry"], base_currency="JPY")
+    assert draft.currency == "JPY"
+    assert parse_optional_args(["sc", "ramen"], base_currency="JPY") == (True, "JPY", "ramen")
+    assert build_currency_text("JPY", 1.0, base_currency="JPY") == ""
+    assert build_currency_text("HKD", 20.0, base_currency="JPY") == " [HKD(1) -> JPY(20.0)]"
+    titled = format_balance_summary({"jaga": 50.0, "larry": -50.0}, title="Group: japan (JPY)", base_currency="JPY")
+    assert titled.startswith("### Group: japan (JPY)\n")
 
 
 def test_foundation_modules_do_not_import_firebase_or_payment_logic():

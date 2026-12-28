@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+
+from constants import UNIFIED_CURRENCY
 
 
 @dataclass
@@ -17,6 +20,7 @@ class PaymentDraft:
     service_charge: bool
     currency: str
     reason: str
+    ledger_id: str = "main"
 
 
 @dataclass
@@ -71,6 +75,16 @@ class BatchMetadata:
     allows_edit: bool = False
     embed_image_url: str | None = None
     extra_log_fields: dict[str, Any] = field(default_factory=dict)
+    guild_id: str | None = None
+    ledger_id: str = "main"
+    ledger_name: str = "server"
+    is_main: bool = True
+    base_currency: str = UNIFIED_CURRENCY
+    log_channel_id: int | None = None
+    channel_id: int | None = None
+    user_discord_map: Mapping[str, str | None] | None = None
+    main_payment_channel_id: int | None = None
+    group_payment_channel_ids: tuple[int, ...] = ()
 
 
 @dataclass

@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { computeClientSplit, parsePriceInput } from "../frontend/math.js";
+import {
+  applyScopeChange,
+  computeClientSplit,
+  parsePriceInput,
+} from "../frontend/math.js";
 
 test("parsePriceInput handles sign toggle and typed minus", () => {
   assert.equal(parsePriceInput("20.5", -1), -20.5);
@@ -175,3 +179,73 @@ test("computeClientSplit validates payer, validUsers, empty items, and positive 
   assert.equal(allZeroNet.ok, false);
   assert.deepEqual(allZeroNet.debtors, []);
 });
+
+test("applyScopeChange updates ledgerId, unifiedCurrency, prunes non-member owners, and falls back payer", () => {
+  const originalItems = [
+    { uid: "item_1", name: "Ramen", price: 1000, owners: ["jaga", "larry", "741"] },
+    { uid: "item_2", name: "Sake", price: 500, owners: ["741"] },
+  ];
+  const japanScope = {
+    ledgerId: "grp-japan",
+    name: "japan",
+    isMain: false,
+    baseCurrency: "JPY",
+    users: ["jaga", "larry"],
+    defaultPayer: "jaga",
+  };
+
+  // Switching when currentPayer is outside new scope -> falls back to scope.defaultPayer
+  const switched = applyScopeChange({
+    scope: japanScope,
+    currentPayer: "741",
+    items: originalItems,
+  });
+
+  assert.equal(switched.ledgerId, "grp-japan");
+  assert.equal(switched.unifiedCurrency, "JPY");
+  assert.deepEqual(switched.users, ["jaga", "larry"]);
+  assert.equal(switched.payer, "jaga");
+  assert.deepEqual(switched.items[0].owners, ["jaga", "larry"]);
+  assert.deepEqual(switched.items[1].owners, []);
+  // Original items are not mutated
+  assert.deepEqual(originalItems[0].owners, ["jaga", "larry", "741"]);
+  assert.deepEqual(originalItems[1].owners, ["741"]);
+
+  // Client split blocks submission because item_2 now has no owners
+  const splitAfterPrune = computeClientSplit({
+    payer: switched.payer,
+    serviceCharge: false,
+    items: switched.items,
+    validUsers: switched.users,
+  });
+  assert.equal(splitAfterPrune.ok, false);
+  assert.ok(splitAfterPrune.itemErrors.has(1));
+
+  // Switching when currentPayer IS in new scope preserves currentPayer
+  const keptPayer = applyScopeChange({
+    scope: japanScope,
+    currentPayer: "larry",
+    items: originalItems,
+  });
+  assert.equal(keptPayer.payer, "larry");
+
+  // Switching when both currentPayer and defaultPayer are unavailable -> resets payer to ""
+  const clearedPayer = applyScopeChange({
+    scope: {
+      ledgerId: "grp-uk",
+      name: "uk",
+      isMain: false,
+      baseCurrency: "GBP",
+      users: ["larry", "tom"],
+      defaultPayer: null,
+    },
+    currentPayer: "jaga",
+    items: originalItems,
+  });
+  assert.equal(clearedPayer.ledgerId, "grp-uk");
+  assert.equal(clearedPayer.unifiedCurrency, "GBP");
+  assert.equal(clearedPayer.payer, "");
+  assert.deepEqual(clearedPayer.items[0].owners, ["larry"]);
+  assert.deepEqual(clearedPayer.items[1].owners, []);
+});
+

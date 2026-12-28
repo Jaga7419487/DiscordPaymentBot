@@ -14,6 +14,7 @@ import httpx
 from config_logger import get_logger
 from constants import (
     LLM_TIMEOUT_SECONDS,
+    LOG_CHANNEL_ID,
     PAYMENT_CHANNEL_ID,
     ROUND_OFF_DP,
     SESSION_TTL_SECONDS,
@@ -22,10 +23,12 @@ from constants import (
     UNIFIED_CURRENCY,
 )
 from llm import LLMConfigError, LLMError, extract_receipt
+from payment.currency import exchange_currency
 from payment.formatting import build_currency_text, build_reason_text
 from payment.models import BatchMetadata, PreparedPayment
 from payment.pipeline import PaymentPipeline
 from session_store import (
+    SessionConflictError,
     SessionEventBus,
     SessionNotFoundError,
     SessionStore,
@@ -194,9 +197,19 @@ async def create_receipt_session(
     users: list[str],
     default_payer: str | None,
     title_hint: str,
+    guild_id: str | None = None,
+    default_ledger_id: str | None = None,
+    scopes: list[dict] | None = None,
 ) -> dict:
     """Create a new PROCESSING receipt session in Firestore and publish its snapshot."""
     session_id = str(uuid.uuid4())
+    extra_kwargs: dict[str, Any] = {}
+    if guild_id is not None:
+        extra_kwargs["guild_id"] = guild_id
+    if default_ledger_id is not None:
+        extra_kwargs["default_ledger_id"] = default_ledger_id
+    if scopes is not None:
+        extra_kwargs["scopes"] = scopes
     doc = await asyncio.to_thread(
         store.create_session,
         session_id=session_id,
@@ -205,6 +218,7 @@ async def create_receipt_session(
         users=users,
         default_payer=default_payer,
         title_hint=title_hint,
+        **extra_kwargs,
     )
     event_bus.publish(session_id, serialize_session(doc))
     return doc
@@ -221,6 +235,37 @@ def _extractor_accepts_timeout(extractor: Any) -> bool:
     return False
 
 
+def _supports_kwarg(callable_obj: Any, kwarg_name: str) -> bool:
+    try:
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _extract_default_scope_currency(session_doc: dict | None) -> str | None:
+    if not isinstance(session_doc, dict):
+        return None
+    scopes = session_doc.get("scopes")
+    if not isinstance(scopes, list) or not scopes:
+        return None
+    default_ledger_id = session_doc.get("defaultLedgerId")
+    selected = None
+    if default_ledger_id is not None:
+        for scope in scopes:
+            if isinstance(scope, dict) and scope.get("ledgerId") == default_ledger_id:
+                selected = scope
+                break
+    if selected is None:
+        selected = scopes[0] if isinstance(scopes[0], dict) else None
+    if selected is None:
+        return None
+    base_cur = str(selected.get("baseCurrency") or "").strip().upper()
+    return base_cur if base_cur in SUPPORTED_CURRENCY else None
+
+
 async def process_receipt_session(
     session_id: str,
     image_url: str,
@@ -231,6 +276,7 @@ async def process_receipt_session(
     *,
     extractor=extract_receipt,
     http_client_factory=httpx.AsyncClient,
+    fallback_currency: str | None = None,
 ) -> None:
     """Download the receipt image, run Vision LLM extraction, and publish the result."""
     total_timeout = float(LLM_TIMEOUT_SECONDS)
@@ -272,7 +318,18 @@ async def process_receipt_session(
 
         currency = (extraction.currency or "").strip().upper()
         if currency not in SUPPORTED_CURRENCY:
-            currency = UNIFIED_CURRENCY
+            resolved_fallback = (fallback_currency or "").strip().upper()
+            if resolved_fallback not in SUPPORTED_CURRENCY:
+                try:
+                    existing_doc = await asyncio.to_thread(
+                        store.get_session, session_id
+                    )
+                except Exception:
+                    existing_doc = None
+                resolved_fallback = (
+                    _extract_default_scope_currency(existing_doc) or UNIFIED_CURRENCY
+                )
+            currency = resolved_fallback
 
         items = [
             {
@@ -329,9 +386,9 @@ def _resolve_payment_pipeline(
         return PaymentPipeline.from_payment_ops(
             payment_ops, task_tracker=track_background_task
         )
-    from payment.payment_logic import get_default_pipeline
-
-    return get_default_pipeline()
+    raise RuntimeError(
+        "Either payment_pipeline or payment_ops must be provided for legacy submission."
+    )
 
 
 def _parse_optional_int(value: Any) -> int | None:
@@ -351,6 +408,7 @@ async def submit_session(
     *,
     payment_ops: Any = None,
     payment_pipeline: Any = None,
+    runtime_manager: Any = None,
 ) -> dict:
     """Validate, atomically claim, apply payments, post Discord confirmation, and finalize."""
     if not isinstance(body, dict):
@@ -361,7 +419,16 @@ async def submit_session(
         raise SplitValidationError("sessionId is required.")
     session_id = raw_session_id.strip()
 
-    pipeline = _resolve_payment_pipeline(payment_pipeline, payment_ops)
+    if runtime_manager is None and payment_pipeline is None and payment_ops is None:
+        from payment.payment_logic import get_runtime_manager
+
+        runtime_manager = get_runtime_manager()
+
+    legacy_pipeline = (
+        _resolve_payment_pipeline(payment_pipeline, payment_ops)
+        if runtime_manager is None
+        else None
+    )
     session_doc, prev_status = await asyncio.to_thread(
         store.claim_for_submit, session_id
     )
@@ -381,27 +448,155 @@ async def submit_session(
         if not isinstance(service_charge, bool):
             raise SplitValidationError("serviceCharge must be a boolean.")
 
-        valid_users = list(pipeline.users or ())
+        discord_info = session_doc.get("discordInfo") or {}
+        owner_id = _parse_optional_int(discord_info.get("userId"))
+        orig_channel_id = _parse_optional_int(discord_info.get("channelId"))
+        source_message_id = _parse_optional_int(discord_info.get("messageId"))
+        submitted_by = str(discord_info.get("userName") or "unknown")
         items = body.get("items")
+
+        undo_validator = None
+        if runtime_manager is not None:
+            raw_guild_id = session_doc.get("guildId")
+            if raw_guild_id is None or not str(raw_guild_id).strip():
+                raise SplitValidationError("Session is missing guild information.")
+            guild_id = str(raw_guild_id).strip()
+
+            raw_ledger_id = body.get("ledgerId")
+            if raw_ledger_id is None:
+                ledger_id = str(session_doc.get("defaultLedgerId") or "main")
+            elif isinstance(raw_ledger_id, str) and raw_ledger_id.strip():
+                ledger_id = raw_ledger_id.strip()
+            else:
+                raise SplitValidationError("ledgerId must be a non-empty string.")
+
+            session_scopes = session_doc.get("scopes")
+            if session_scopes is not None:
+                if not isinstance(session_scopes, list):
+                    raise SplitValidationError("Session scopes metadata is malformed.")
+                allowed_ledger_ids = {
+                    s.get("ledgerId")
+                    for s in session_scopes
+                    if isinstance(s, dict) and s.get("ledgerId") is not None
+                }
+                if ledger_id not in allowed_ledger_ids:
+                    raise SplitValidationError(
+                        f"Target ledger '{ledger_id}' is not authorized for this session."
+                    )
+
+            guild_state = await asyncio.to_thread(runtime_manager.get_guild, guild_id)
+            if guild_state is None or not guild_state.setup_complete:
+                raise SplitValidationError(
+                    "This server is not set up. Please run !setup first."
+                )
+            if not guild_state.active:
+                raise SessionConflictError(
+                    "This server's bot is currently paused. Re-enable it with !switch before submitting."
+                )
+
+            ledger = guild_state.get_ledger(ledger_id)
+            if ledger is None:
+                raise SplitValidationError(
+                    "The selected group no longer exists. Please choose another scope or start a new session."
+                )
+
+            if not ledger.is_main:
+                uploader_name = guild_state.get_username_by_discord_id(
+                    discord_info.get("userId")
+                )
+                if uploader_name is None or uploader_name not in ledger.users:
+                    raise SplitValidationError(
+                        f"You are no longer a member of group '{ledger.name}'."
+                    )
+
+            scope = guild_state.make_scope(ledger_id)
+            if scope is None:
+                raise SplitValidationError("Target ledger scope is unavailable.")
+
+            valid_users = list(ledger.users)
+            base_currency = (ledger.base_currency or UNIFIED_CURRENCY).upper()
+            ledger_name = ledger.name
+            is_main = bool(ledger.is_main)
+            pipeline = PaymentPipeline(
+                ledger,
+                runtime_manager.repo,
+                task_tracker=track_background_task,
+            )
+            fx_fn = exchange_currency
+            undo_validator = runtime_manager.validate_undo_target
+
+            reply_channel_id = (
+                orig_channel_id
+                if orig_channel_id is not None
+                else (
+                    ledger.payment_channel_id
+                    if ledger.payment_channel_id is not None
+                    else scope.main_payment_channel_id
+                )
+            )
+            channel_label = (
+                "payment"
+                if reply_channel_id == scope.main_payment_channel_id
+                or reply_channel_id in scope.group_payment_channel_ids
+                else "others"
+            )
+            meta_guild_id = scope.guild_id
+            meta_log_channel_id = scope.log_channel_id
+            meta_user_discord_map = scope.user_discord_map
+            meta_main_payment_channel_id = scope.main_payment_channel_id
+            meta_group_payment_channel_ids = scope.group_payment_channel_ids
+        else:
+            pipeline = legacy_pipeline
+            valid_users = list(pipeline.users or ())
+            base_currency = UNIFIED_CURRENCY
+            ledger_id = "main"
+            ledger_name = "server"
+            is_main = True
+            fx_fn = pipeline.exchange_fn
+
+            reply_channel_id = (
+                orig_channel_id if orig_channel_id is not None else PAYMENT_CHANNEL_ID
+            )
+            channel_label = "payment"
+            meta_guild_id = None
+            meta_log_channel_id = LOG_CHANNEL_ID
+            if payment_ops is not None:
+                meta_user_discord_map = (
+                    payment_ops.get("user_discord_map")
+                    if isinstance(payment_ops, dict)
+                    else getattr(payment_ops, "user_discord_map", None)
+                )
+            else:
+                meta_user_discord_map = None
+            meta_main_payment_channel_id = PAYMENT_CHANNEL_ID
+            meta_group_payment_channel_ids = ()
 
         # Validate payer, currency, items, owners, and negative net debtors before external FX calls.
         preliminary = compute_split(
             payer=body.get("payer"),
-            currency=body.get("currency", UNIFIED_CURRENCY),
+            currency=body.get("currency", base_currency),
             service_charge=service_charge,
             items=items,
             valid_users=valid_users,
             supported_currencies=SUPPORTED_CURRENCY,
-            unified_currency=UNIFIED_CURRENCY,
+            unified_currency=base_currency,
             exchange_rate=1.0,
             round_dp=ROUND_OFF_DP,
         )
 
-        if preliminary.currency != UNIFIED_CURRENCY:
+        if preliminary.currency != base_currency:
             try:
-                _, exchange_rate = await asyncio.to_thread(
-                    pipeline.exchange_fn, preliminary.currency, 1.0
-                )
+                if _supports_kwarg(fx_fn, "to_cur"):
+                    _, exchange_rate = await asyncio.to_thread(
+                        fx_fn,
+                        preliminary.currency,
+                        1.0,
+                        to_cur=base_currency,
+                    )
+                else:
+                    _, exchange_rate = await asyncio.to_thread(
+                        fx_fn, preliminary.currency, 1.0
+                    )
                 if (
                     isinstance(exchange_rate, bool)
                     or not isinstance(exchange_rate, (int, float))
@@ -416,7 +611,7 @@ async def submit_session(
                     "Exchange rate lookup failed for session %s (%s -> %s, %s): %s",
                     session_id,
                     preliminary.currency,
-                    UNIFIED_CURRENCY,
+                    base_currency,
                     type(exc).__name__,
                     _sanitize_secret_text(str(exc)),
                 )
@@ -430,7 +625,7 @@ async def submit_session(
                 items=items,
                 valid_users=valid_users,
                 supported_currencies=SUPPORTED_CURRENCY,
-                unified_currency=UNIFIED_CURRENCY,
+                unified_currency=base_currency,
                 exchange_rate=exchange_rate,
                 round_dp=ROUND_OFF_DP,
             )
@@ -438,15 +633,25 @@ async def submit_session(
             split_result = preliminary
 
         msg_time = datetime.now(TIMEZONE)
-        discord_info = session_doc.get("discordInfo") or {}
-        submitted_by = str(discord_info.get("userName") or "unknown")
         reason_fn = getattr(pipeline, "build_reason_text", build_reason_text)
         currency_fn = getattr(pipeline, "build_currency_text", build_currency_text)
         reason_text = reason_fn(effective_title)
-        currency_text = currency_fn(
-            split_result.currency, split_result.exchange_rate
-        )
+        if _supports_kwarg(currency_fn, "base_currency"):
+            currency_text = currency_fn(
+                split_result.currency,
+                split_result.exchange_rate,
+                base_currency=base_currency,
+            )
+        else:
+            currency_text = currency_fn(
+                split_result.currency, split_result.exchange_rate
+            )
         log_cmd = f"!pm (image) {clean_title}".strip()
+
+        scope_prefix = "" if is_main else f"[{ledger_name}] "
+        base_cur_suffix = (
+            f" {base_currency}" if (not is_main or base_currency != "HKD") else ""
+        )
 
         prepared: list[PreparedPayment] = [
             PreparedPayment(
@@ -457,27 +662,33 @@ async def submit_session(
                 actual_amount=record.amount,
                 reason_text=reason_text,
                 log_content=(
-                    f"{submitted_by}: {record.debtor} owe {split_result.payer} "
-                    f"${record.amount}{reason_text}{currency_text}"
+                    f"{scope_prefix}{submitted_by}: {record.debtor} owe {split_result.payer} "
+                    f"${record.amount}{base_cur_suffix}{reason_text}{currency_text}"
                 ),
             )
             for record in split_result.records
         ]
 
-        owner_id = _parse_optional_int(discord_info.get("userId"))
-        channel_id = _parse_optional_int(discord_info.get("channelId"))
-        source_message_id = _parse_optional_int(discord_info.get("messageId"))
-
         meta = BatchMetadata(
             author_id=owner_id if owner_id is not None else 0,
             author_name=submitted_by,
-            channel_label="payment",
+            channel_label=channel_label,
             command_text=log_cmd,
             timestamp=msg_time,
             source_message_id=source_message_id,
             allows_edit=False,
             embed_image_url=session_doc.get("imageUrl"),
             extra_log_fields={"sessionId": session_id},
+            guild_id=meta_guild_id,
+            ledger_id=ledger_id,
+            ledger_name=ledger_name,
+            is_main=is_main,
+            base_currency=base_currency,
+            log_channel_id=meta_log_channel_id,
+            channel_id=reply_channel_id,
+            user_discord_map=meta_user_discord_map,
+            main_payment_channel_id=meta_main_payment_channel_id,
+            group_payment_channel_ids=meta_group_payment_channel_ids,
         )
 
         def mark_applied() -> None:
@@ -488,12 +699,10 @@ async def submit_session(
             prepared,
             meta,
             bot=bot,
-            reply_to=(
-                channel_id if channel_id is not None else PAYMENT_CHANNEL_ID,
-                source_message_id,
-            ),
+            reply_to=(reply_channel_id, source_message_id),
             wait_for_undo=False,
             on_applied=mark_applied,
+            undo_validator=undo_validator,
         )
 
         warning = (
@@ -512,6 +721,9 @@ async def submit_session(
                 {"debtor": r.debtor, "amount": r.amount}
                 for r in split_result.records
             ],
+            "ledgerId": ledger_id,
+            "ledgerName": ledger_name,
+            "baseCurrency": base_currency,
         }
         final_doc = await asyncio.to_thread(
             store.mark_submitted,

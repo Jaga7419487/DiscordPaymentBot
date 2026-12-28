@@ -216,6 +216,11 @@ def _make_payment_ops(*, rate: float = 0.052, users: list[str] | None = None):
 
     ops = SimpleNamespace(
         user_list=list(users if users is not None else ["jaga", "larry", "741"]),
+        user_discord_map={
+            "jaga": "635760265975169044",
+            "larry": "641546398764105759",
+            "741": "688994217745580067",
+        },
         exchange_currency=exchange_currency,
         payment_handling=payment_handling,
         write_log=write_log,
@@ -1440,3 +1445,850 @@ def test_no_eager_firebase_or_payment_logic_imports():
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+class _FakeGuildRepo:
+    """In-memory Firestore repository double for multi-guild receipt submission tests."""
+
+    def __init__(self, guild_data: dict[str, dict]):
+        self._guilds = copy.deepcopy(guild_data)
+        self.balance_updates: list[tuple] = []
+        self.guild_logs: list[dict] = []
+        self.log_updates: list[tuple] = []
+
+    def load_guild(self, guild_id: str):
+        return copy.deepcopy(self._guilds.get(str(guild_id)))
+
+    def update_ledger_balance(self, guild_id: str, ledger_id: str, deltas: dict, timestamp):
+        self.balance_updates.append((guild_id, ledger_id, copy.deepcopy(deltas), timestamp))
+
+    def set_guild_active(self, guild_id: str, active: bool, timestamp):
+        self._guilds[str(guild_id)]["config"]["active"] = active
+
+    def delete_guild_ledger(self, guild_id: str, ledger_id: str):
+        self._guilds[str(guild_id)]["ledgers"].pop(ledger_id, None)
+
+    def update_guild_ledger(self, guild_id: str, ledger_id: str, updates: dict, *, remove_members=None):
+        ledger = self._guilds[str(guild_id)]["ledgers"][ledger_id]
+        for key, value in updates.items():
+            if key.startswith("balances."):
+                ledger["balances"][key.split(".", 1)[1]] = value
+            else:
+                ledger[key] = value
+        for member in remove_members or ():
+            ledger["balances"].pop(member, None)
+
+    def write_guild_log(
+        self,
+        guild_id: str,
+        log_type: str,
+        channel_label: str,
+        channel_id: int,
+        entered_by: str,
+        cmd: str,
+        timestamp,
+        *,
+        ledger_id: str = "main",
+        ledger_name: str = "server",
+        **kwargs,
+    ):
+        ref = f"guild-log-{len(self.guild_logs) + 1}"
+        self.guild_logs.append(
+            {
+                "ref": ref,
+                "guild_id": guild_id,
+                "log_type": log_type,
+                "channel_label": channel_label,
+                "channel_id": channel_id,
+                "entered_by": entered_by,
+                "cmd": cmd,
+                "timestamp": timestamp,
+                "ledger_id": ledger_id,
+                "ledger_name": ledger_name,
+                "kwargs": copy.deepcopy(kwargs),
+            }
+        )
+        return ref
+
+    def update_log(self, doc_ref, **kwargs):
+        self.log_updates.append((doc_ref, copy.deepcopy(kwargs)))
+
+
+def _make_multi_guild_runtime(*, active: bool = True):
+    from payment.guild_runtime import GuildRuntimeManager
+
+    guild_id = "guild-100"
+    group_id = "grp-japan"
+    repo = _FakeGuildRepo(
+        {
+            guild_id: {
+                "config": {
+                    "active": active,
+                    "setupComplete": True,
+                },
+                "users": {
+                    "jaga": {"discordId": "635760265975169044"},
+                    "larry": {"discordId": "641546398764105759"},
+                    "741": {"discordId": "688994217745580067"},
+                },
+                "ledgers": {
+                    "main": {
+                        "name": "server",
+                        "isMain": True,
+                        "baseCurrency": "HKD",
+                        "paymentChannelId": 5001,
+                        "logChannelId": 5002,
+                        "balances": {"jaga": 0.0, "larry": 0.0, "741": 0.0},
+                    },
+                    group_id: {
+                        "name": "japan",
+                        "isMain": False,
+                        "baseCurrency": "JPY",
+                        "paymentChannelId": 6001,
+                        "logChannelId": 6002,
+                        "balances": {"jaga": 0.0, "larry": 0.0},
+                    },
+                },
+            }
+        }
+    )
+    runtime_manager = GuildRuntimeManager(firebase_mgr=repo)
+    return runtime_manager, repo, guild_id, group_id
+
+
+def _seed_guild_session(
+    store: SessionStore,
+    runtime_manager,
+    guild_id: str,
+    *,
+    session_id: str = "sess-guild",
+    default_ledger_id: str = "grp-japan",
+    channel_id: int = 6001,
+    status: str = "READY",
+    scopes_override: list[dict] | None = None,
+) -> dict:
+    guild_state = runtime_manager.get_guild(guild_id)
+    scopes = (
+        scopes_override
+        if scopes_override is not None
+        else guild_state.build_scopes_for_discord_user("635760265975169044")
+    )
+    active_scope = next(
+        (s for s in scopes if s["ledgerId"] == default_ledger_id),
+        scopes[0],
+    )
+    doc = store.create_session(
+        session_id=session_id,
+        discord_info={
+            "userId": "635760265975169044",
+            "userName": "jaga",
+            "channelId": str(channel_id),
+            "messageId": "1455212140129685574",
+        },
+        image_url="https://cdn.discordapp.com/attachments/1/2/receipt.jpg",
+        users=list(active_scope["users"]),
+        default_payer=active_scope["defaultPayer"],
+        title_hint="Tokyo Dinner",
+        guild_id=guild_id,
+        default_ledger_id=default_ledger_id,
+        scopes=scopes,
+    )
+    if status == "READY":
+        doc = store.mark_ready(
+            session_id,
+            payload={
+                "title": "Tokyo Dinner",
+                "currency": active_scope["baseCurrency"],
+                "serviceChargeDetected": False,
+                "items": [{"id": "item_1", "name": "Ramen", "price": 100.0}],
+            },
+            llm_meta={
+                "provider": "gemini",
+                "model": "gemini-3.5-flash-lite",
+                "reasoningEffort": "low",
+                "latencyMs": 900,
+            },
+        )
+    return doc
+
+
+def test_process_receipt_session_falls_back_to_default_scope_base_currency():
+    async def _run():
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        scopes = [
+            {
+                "ledgerId": "main",
+                "name": "server",
+                "isMain": True,
+                "baseCurrency": "HKD",
+                "users": ["jaga", "larry", "741"],
+                "defaultPayer": "jaga",
+            },
+            {
+                "ledgerId": "grp-japan",
+                "name": "japan",
+                "isMain": False,
+                "baseCurrency": "JPY",
+                "users": ["jaga", "larry"],
+                "defaultPayer": "jaga",
+            },
+        ]
+        doc = await create_receipt_session(
+            store,
+            bus,
+            discord_info={
+                "userId": "635760265975169044",
+                "userName": "jaga",
+                "channelId": "6001",
+                "messageId": "222",
+            },
+            image_url="https://cdn.discordapp.com/attachments/receipt.png",
+            users=["jaga", "larry"],
+            default_payer="jaga",
+            title_hint="Shibuya Izakaya",
+            guild_id="guild-100",
+            default_ledger_id="grp-japan",
+            scopes=scopes,
+        )
+        session_id = doc["sessionId"]
+
+        class FakeResponse:
+            content = b"img-bytes"
+            headers = {"content-type": "image/jpeg"}
+
+            def raise_for_status(self):
+                return None
+
+        class FakeAsyncClient:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def get(self, url: str):
+                return FakeResponse()
+
+        async def extractor_with_unsupported_currency(image_bytes: bytes, mime_type: str):
+            return ExtractionResult(
+                extraction=ReceiptExtraction(
+                    title="Izakaya",
+                    currency="XYZ",
+                    service_charge_detected=False,
+                    items=[ExtractedItem(id="item_1", name="Yakitori", price=1200.0)],
+                ),
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                reasoning_effort=None,
+                latency_ms=400,
+            )
+
+        await process_receipt_session(
+            session_id=session_id,
+            image_url="https://cdn.discordapp.com/attachments/receipt.png",
+            attachment_content_type="image/jpeg",
+            title_hint="Shibuya Izakaya",
+            store=store,
+            event_bus=bus,
+            extractor=extractor_with_unsupported_currency,
+            http_client_factory=FakeAsyncClient,
+        )
+
+        stored = store.get_session(session_id)
+        assert stored["status"] == "READY"
+        assert stored["payload"]["currency"] == "JPY"
+
+        # Explicit fallback_currency parameter takes precedence when LLM omits currency
+        doc2 = await create_receipt_session(
+            store,
+            bus,
+            discord_info={
+                "userId": "635760265975169044",
+                "userName": "jaga",
+                "channelId": "6001",
+                "messageId": "223",
+            },
+            image_url="https://cdn.discordapp.com/attachments/receipt2.png",
+            users=["jaga", "larry"],
+            default_payer="jaga",
+            title_hint="Cafe",
+        )
+
+        async def extractor_omitting_currency(image_bytes: bytes, mime_type: str):
+            return SimpleNamespace(
+                extraction=SimpleNamespace(
+                    title="Cafe",
+                    currency=None,
+                    service_charge_detected=False,
+                    items=[SimpleNamespace(id="item_1", name="Coffee", price=5.0)],
+                ),
+                provider="gemini",
+                model="gemini-3.5-flash-lite",
+                reasoning_effort=None,
+                latency_ms=250,
+            )
+
+        await process_receipt_session(
+            session_id=doc2["sessionId"],
+            image_url="https://cdn.discordapp.com/attachments/receipt2.png",
+            attachment_content_type="image/jpeg",
+            title_hint="Cafe",
+            store=store,
+            event_bus=bus,
+            extractor=extractor_omitting_currency,
+            http_client_factory=FakeAsyncClient,
+            fallback_currency="USD",
+        )
+        stored2 = store.get_session(doc2["sessionId"])
+        assert stored2["status"] == "READY"
+        assert stored2["payload"]["currency"] == "USD"
+
+    asyncio.run(_run())
+
+
+def test_submit_runtime_manager_rejects_tampered_ledger_deleted_group_and_removed_uploader():
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    rm, _, guild_id, group_id = _make_multi_guild_runtime(active=True)
+
+    try:
+        # 1) Tampered ledgerId not in session["scopes"] -> 400 + revert to READY
+        _seed_guild_session(
+            store,
+            rm,
+            guild_id,
+            session_id="sess-tampered",
+            default_ledger_id="main",
+            scopes_override=[
+                {
+                    "ledgerId": "main",
+                    "name": "server",
+                    "isMain": True,
+                    "baseCurrency": "HKD",
+                    "users": ["jaga", "larry", "741"],
+                    "defaultPayer": "jaga",
+                }
+            ],
+        )
+
+        # 2) Deleted group ledger -> 400 + revert to READY
+        _seed_guild_session(
+            store,
+            rm,
+            guild_id,
+            session_id="sess-deleted-grp",
+            default_ledger_id=group_id,
+        )
+
+        # 3) Uploader removed from custom group mid-session -> 400 + revert to READY
+        _seed_guild_session(
+            store,
+            rm,
+            guild_id,
+            session_id="sess-removed-uploader",
+            default_ledger_id=group_id,
+        )
+
+        backend.configure_app(
+            backend.app,
+            bot=None,
+            store=store,
+            event_bus=bus,
+            runtime_manager=rm,
+        )
+
+        with TestClient(backend.app) as client:
+            r_tampered = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-tampered",
+                    "ledgerId": group_id,
+                    "payer": "jaga",
+                    "title": "Dinner",
+                    "currency": "JPY",
+                    "serviceCharge": False,
+                    "items": [{"name": "Ramen", "price": 500.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_tampered.status_code == 400
+            assert store.get_session("sess-tampered")["status"] == "READY"
+
+            # Remove uploader "jaga" from japan mid-session
+            ok, msg = rm.leave_group(
+                guild_id,
+                group_id,
+                "jaga",
+                datetime(2026, 12, 25, 14, 5, 0, tzinfo=timezone.utc),
+            )
+            assert ok, msg
+
+            r_removed = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-removed-uploader",
+                    "ledgerId": group_id,
+                    "payer": "larry",
+                    "title": "Dinner",
+                    "currency": "JPY",
+                    "serviceCharge": False,
+                    "items": [{"name": "Ramen", "price": 500.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_removed.status_code == 400
+            assert store.get_session("sess-removed-uploader")["status"] == "READY"
+
+            # Delete japan group completely
+            ok_del, msg_del = rm.delete_group(guild_id, group_id)
+            assert ok_del, msg_del
+
+            r_deleted = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-deleted-grp",
+                    "ledgerId": group_id,
+                    "payer": "jaga",
+                    "title": "Dinner",
+                    "currency": "JPY",
+                    "serviceCharge": False,
+                    "items": [{"name": "Ramen", "price": 500.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_deleted.status_code == 400
+            assert store.get_session("sess-deleted-grp")["status"] == "READY"
+    finally:
+        rm.stop_worker(timeout=2.0)
+        backend.configure_app(backend.app)
+
+
+def test_submit_runtime_manager_paused_guild_returns_409_reverts_claim_and_retries_after_resume():
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    rm, _, guild_id, group_id = _make_multi_guild_runtime(active=False)
+    _seed_guild_session(
+        store,
+        rm,
+        guild_id,
+        session_id="sess-paused",
+        default_ledger_id=group_id,
+    )
+
+    orig_msg = FakeDiscordMessage(msg_id=1455212140129685574)
+    pay_ch = FakeDiscordChannel(6001, original_message=orig_msg)
+    grp_log_ch = FakeDiscordChannel(6002)
+    bot = FakeDiscordBot({6001: pay_ch, 6002: grp_log_ch})
+
+    backend.configure_app(
+        backend.app,
+        bot=bot,
+        store=store,
+        event_bus=bus,
+        runtime_manager=rm,
+    )
+    payload = {
+        "sessionId": "sess-paused",
+        "ledgerId": group_id,
+        "payer": "jaga",
+        "title": "Ramen",
+        "currency": "JPY",
+        "serviceCharge": False,
+        "items": [{"name": "Ramen", "price": 1000.0, "owners": ["larry"]}],
+    }
+
+    try:
+        with TestClient(backend.app) as client:
+            r409 = client.post("/api/submit", json=payload)
+            assert r409.status_code == 409
+            assert "paused" in r409.json()["detail"].lower()
+            assert "!switch" in r409.json()["detail"]
+            # Claim reverted so session remains retryable
+            assert store.get_session("sess-paused")["status"] == "READY"
+            assert rm.get_guild(guild_id).get_ledger(group_id).records == {
+                "jaga": 0.0,
+                "larry": 0.0,
+            }
+
+            # Resume guild with toggle_active -> retry succeeds!
+            new_active = rm.toggle_active(
+                guild_id, datetime(2026, 12, 25, 14, 6, 0, tzinfo=timezone.utc)
+            )
+            assert new_active is True
+
+            r200 = client.post("/api/submit", json=payload)
+            assert r200.status_code == 200
+            data = r200.json()
+            assert data["status"] == "SUBMITTED"
+            assert data["submittedResult"]["ledgerId"] == group_id
+            assert data["submittedResult"]["baseCurrency"] == "JPY"
+            assert rm.get_guild(guild_id).get_ledger(group_id).records == {
+                "jaga": 1000.0,
+                "larry": -1000.0,
+            }
+    finally:
+        rm.stop_worker(timeout=2.0)
+        backend.configure_app(backend.app)
+
+
+def test_submit_runtime_manager_group_converts_currency_routes_logs_and_returns_metadata(
+    monkeypatch,
+):
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    rm, repo, guild_id, group_id = _make_multi_guild_runtime(active=True)
+    _seed_guild_session(
+        store,
+        rm,
+        guild_id,
+        session_id="sess-japan-fx",
+        default_ledger_id=group_id,
+        channel_id=6001,
+    )
+
+    orig_msg = FakeDiscordMessage(msg_id=1455212140129685574)
+    main_pay_ch = FakeDiscordChannel(5001)
+    main_log_ch = FakeDiscordChannel(5002)
+    grp_pay_ch = FakeDiscordChannel(6001, original_message=orig_msg)
+    grp_log_ch = FakeDiscordChannel(6002)
+    bot = FakeDiscordBot(
+        {
+            5001: main_pay_ch,
+            5002: main_log_ch,
+            6001: grp_pay_ch,
+            6002: grp_log_ch,
+        }
+    )
+
+    fx_calls: list[tuple[str, float, str]] = []
+
+    def fake_exchange(from_cur: str, amount: float, *, to_cur: str = "HKD"):
+        fx_calls.append((from_cur, amount, to_cur))
+        assert from_cur == "HKD"
+        assert to_cur == "JPY"
+        return amount * 20.0, 20.0
+
+    monkeypatch.setattr(session_service, "exchange_currency", fake_exchange)
+
+    backend.configure_app(
+        backend.app,
+        bot=bot,
+        store=store,
+        event_bus=bus,
+        runtime_manager=rm,
+    )
+
+    try:
+        with TestClient(backend.app) as client:
+            resp = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-japan-fx",
+                    "ledgerId": group_id,
+                    "payer": "jaga",
+                    "title": "Airport Express",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [
+                        {"name": "Ticket", "price": 100.0, "owners": ["larry"]},
+                    ],
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "SUBMITTED"
+            sr = body["submittedResult"]
+            assert sr["ledgerId"] == group_id
+            assert sr["ledgerName"] == "japan"
+            assert sr["baseCurrency"] == "JPY"
+            assert sr["currency"] == "HKD"
+            assert sr["exchangeRate"] == 20.0
+            assert sr["records"] == [{"debtor": "larry", "amount": 2000.0}]
+
+            # FX called with to_cur="JPY"
+            assert fx_calls == [("HKD", 1.0, "JPY")]
+
+            # Group ledger updated; main ledger untouched
+            guild_state = rm.get_guild(guild_id)
+            assert guild_state.get_ledger(group_id).records == {
+                "jaga": 2000.0,
+                "larry": -2000.0,
+            }
+            assert guild_state.main_ledger.records == {
+                "jaga": 0.0,
+                "larry": 0.0,
+                "741": 0.0,
+            }
+
+            # Audit log sent to group's log channel (6002), NOT main log channel (5002)
+            assert len(main_log_ch.sent) == 0
+            assert len(grp_log_ch.sent) == 1
+            audit_line = grp_log_ch.sent[0]["content"]
+            assert audit_line.startswith("[japan] ")
+            assert "larry owe jaga $2000.0 JPY" in audit_line
+            assert "[HKD(1) -> JPY(20.0)]" in audit_line
+
+            # write_guild_log called with group metadata & currency
+            assert len(repo.guild_logs) == 1
+            glog = repo.guild_logs[0]
+            assert glog["guild_id"] == guild_id
+            assert glog["log_type"] == "payment"
+            assert glog["ledger_id"] == group_id
+            assert glog["ledger_name"] == "japan"
+            assert glog["kwargs"]["currency"] == "JPY"
+            assert glog["kwargs"]["source_message_id"] == 1455212140129685574
+            assert glog["kwargs"]["sessionId"] == "sess-japan-fx"
+
+            # Confirmation embed shows group scope + dynamic mentions
+            assert len(orig_msg.replies) == 1
+            embed = orig_msg.replies[0]["embed"]
+            assert "[japan · JPY]" in embed.title
+            assert "<@635760265975169044>" in embed.description
+            assert "<@641546398764105759>" in embed.description
+    finally:
+        rm.stop_worker(timeout=2.0)
+        backend.configure_app(backend.app)
+
+
+def test_backend_lifespan_stops_configured_runtime_manager():
+    stop_calls = 0
+
+    class FakeRuntimeManager:
+        def stop_worker(self):
+            nonlocal stop_calls
+            stop_calls += 1
+
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    backend.configure_app(
+        backend.app,
+        bot=None,
+        store=store,
+        event_bus=bus,
+        runtime_manager=FakeRuntimeManager(),
+    )
+    try:
+        with TestClient(backend.app) as client:
+            assert client.get("/keep_alive").status_code == 200
+            assert stop_calls == 0
+        assert stop_calls == 1
+    finally:
+        backend.configure_app(backend.app)
+
+
+def test_submit_runtime_manager_wires_undo_validator_guard(monkeypatch):
+    import payment.pipeline as pipeline_mod
+
+    async def _run():
+        FakeUndoView.instances.clear()
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        rm, _, guild_id, group_id = _make_multi_guild_runtime(active=True)
+        _seed_guild_session(
+            store,
+            rm,
+            guild_id,
+            session_id="sess-undo-guard",
+            default_ledger_id=group_id,
+            channel_id=6001,
+        )
+
+        orig_msg = FakeDiscordMessage(msg_id=1455212140129685574)
+        grp_pay_ch = FakeDiscordChannel(6001, original_message=orig_msg)
+        grp_log_ch = FakeDiscordChannel(6002)
+        bot = FakeDiscordBot({6001: grp_pay_ch, 6002: grp_log_ch})
+
+        orig_pipeline_cls = pipeline_mod.PaymentPipeline
+
+        def _pipeline_with_fake_undo(*args, **kwargs):
+            kwargs.setdefault("undo_view_cls", FakeUndoView)
+            return orig_pipeline_cls(*args, **kwargs)
+
+        monkeypatch.setattr(session_service, "PaymentPipeline", _pipeline_with_fake_undo)
+
+        try:
+            result = await submit_session(
+                {
+                    "sessionId": "sess-undo-guard",
+                    "ledgerId": group_id,
+                    "payer": "jaga",
+                    "title": "Izakaya",
+                    "currency": "JPY",
+                    "serviceCharge": False,
+                    "items": [{"name": "Ramen", "price": 800.0, "owners": ["larry"]}],
+                },
+                bot,
+                store,
+                bus,
+                runtime_manager=rm,
+            )
+            assert result["status"] == "SUBMITTED"
+            assert len(FakeUndoView.instances) == 1
+            undo_view = FakeUndoView.instances[0]
+
+            # Remove group from GuildState post-confirmation to simulate deletion
+            rm.get_guild(guild_id).groups.pop(group_id, None)
+
+            undo_view.trigger_undo(user_name="jaga")
+            await asyncio.sleep(0.05)
+
+            assert len(undo_view.message.replies) == 1
+            assert "cannot undo" in undo_view.message.replies[0]["content"].lower()
+        finally:
+            rm.stop_worker(timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_submit_session_fallback_uses_get_runtime_manager_and_dead_pipeline_removed(monkeypatch):
+    import payment.payment_logic as pl
+
+    with pytest.raises(RuntimeError):
+        session_service._resolve_payment_pipeline(None, None)
+
+    async def _run():
+        FakeUndoView.instances.clear()
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        rm, repo, guild_id, group_id = _make_multi_guild_runtime(active=True)
+        # Seed session in a non-payment channel (9999) to also verify channel_label == "others"
+        _seed_guild_session(
+            store,
+            rm,
+            guild_id,
+            session_id="sess-fallback-rm",
+            default_ledger_id="main",
+            channel_id=9999,
+        )
+
+        orig_msg = FakeDiscordMessage(msg_id=1455212140129685574)
+        other_ch = FakeDiscordChannel(9999, original_message=orig_msg)
+        main_log_ch = FakeDiscordChannel(5002)
+        bot = FakeDiscordBot({9999: other_ch, 5002: main_log_ch})
+
+        prev_rm = pl._runtime_manager
+        pl.set_runtime_manager(rm)
+        try:
+            result = await submit_session(
+                {
+                    "sessionId": "sess-fallback-rm",
+                    "ledgerId": "main",
+                    "payer": "jaga",
+                    "title": "Fallback Test",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [{"name": "Coffee", "price": 40.0, "owners": ["larry"]}],
+                },
+                bot,
+                store,
+                bus,
+                # runtime_manager, payment_pipeline, payment_ops ALL None -> calls get_runtime_manager()
+            )
+            assert result["status"] == "SUBMITTED"
+            assert rm.get_guild(guild_id).main_ledger.records["jaga"] == 40.0
+            assert repo.guild_logs[-1]["channel_label"] == "others"
+        finally:
+            pl.set_runtime_manager(prev_rm)
+            rm.stop_worker(timeout=2.0)
+
+    asyncio.run(_run())
+
+
+def test_submit_validation_guards_setup_incomplete_missing_userid_and_malformed_scopes():
+    store, collection, _ = _make_store()
+    bus = SessionEventBus()
+    rm, repo, guild_id, group_id = _make_multi_guild_runtime(active=True)
+    backend.configure_app(
+        backend.app,
+        bot=FakeDiscordBot({}),
+        store=store,
+        event_bus=bus,
+        runtime_manager=rm,
+    )
+
+    try:
+        with TestClient(backend.app) as client:
+            # 1. Missing userId on a custom group session -> fail closed with 400 + claim reverted
+            _seed_guild_session(
+                store,
+                rm,
+                guild_id,
+                session_id="sess-no-uid",
+                default_ledger_id=group_id,
+            )
+            collection._docs["sess-no-uid"]["discordInfo"].pop("userId", None)
+
+            r_uid = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-no-uid",
+                    "ledgerId": group_id,
+                    "payer": "jaga",
+                    "title": "No UID",
+                    "currency": "JPY",
+                    "serviceCharge": False,
+                    "items": [{"name": "Ramen", "price": 500.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_uid.status_code == 400
+            assert "no longer a member" in r_uid.json()["detail"].lower()
+            assert store.get_session("sess-no-uid")["status"] == "READY"
+
+            # 2. Malformed non-list scopes -> 400 + claim reverted
+            _seed_guild_session(
+                store,
+                rm,
+                guild_id,
+                session_id="sess-bad-scopes",
+                default_ledger_id="main",
+            )
+            collection._docs["sess-bad-scopes"]["scopes"] = "not-a-list"
+
+            r_scopes = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-bad-scopes",
+                    "ledgerId": "main",
+                    "payer": "jaga",
+                    "title": "Bad Scopes",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [{"name": "Tea", "price": 20.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_scopes.status_code == 400
+            assert "malformed" in r_scopes.json()["detail"].lower()
+            assert store.get_session("sess-bad-scopes")["status"] == "READY"
+
+            # 3. Guild with setup_complete=False -> 400 + claim reverted
+            _seed_guild_session(
+                store,
+                rm,
+                guild_id,
+                session_id="sess-unconfigured",
+                default_ledger_id="main",
+            )
+            rm.get_guild(guild_id).setup_complete = False
+
+            r_setup = client.post(
+                "/api/submit",
+                json={
+                    "sessionId": "sess-unconfigured",
+                    "ledgerId": "main",
+                    "payer": "jaga",
+                    "title": "Unconfigured",
+                    "currency": "HKD",
+                    "serviceCharge": False,
+                    "items": [{"name": "Tea", "price": 20.0, "owners": ["larry"]}],
+                },
+            )
+            assert r_setup.status_code == 400
+            assert "!setup" in r_setup.json()["detail"].lower()
+            assert store.get_session("sess-unconfigured")["status"] == "READY"
+    finally:
+        rm.stop_worker(timeout=2.0)
+        backend.configure_app(backend.app)
+
+
+
