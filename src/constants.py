@@ -273,11 +273,24 @@ def _parse_positive_float_env(name: str, default: float) -> float:
     return value
 
 
-# image input / vision llm / web sessions
+# llm / multimodal payment input / web sessions
 APP_PUBLIC_URL: str = os.getenv("APP_PUBLIC_URL", "").strip().rstrip("/")
 LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini").strip().lower() or "gemini"
 LLM_MODEL: str = os.getenv("LLM_MODEL", "").strip()
 LLM_REASONING_EFFORT: str = os.getenv("LLM_REASONING_EFFORT", "").strip()
+LLM_IMAGE_PROVIDER: str = os.getenv("LLM_IMAGE_PROVIDER", "").strip().lower()
+LLM_IMAGE_MODEL: str = os.getenv("LLM_IMAGE_MODEL", "").strip()
+LLM_IMAGE_REASONING_EFFORT: str = os.getenv("LLM_IMAGE_REASONING_EFFORT", "").strip()
+LLM_AUDIO_PROVIDER: str = os.getenv("LLM_AUDIO_PROVIDER", "").strip().lower()
+LLM_AUDIO_MODEL: str = os.getenv("LLM_AUDIO_MODEL", "").strip()
+LLM_AUDIO_REASONING_EFFORT: str = os.getenv("LLM_AUDIO_REASONING_EFFORT", "").strip()
+LLM_TEXT_PROVIDER: str = os.getenv("LLM_TEXT_PROVIDER", "").strip().lower()
+LLM_TEXT_MODEL: str = os.getenv("LLM_TEXT_MODEL", "").strip()
+LLM_TEXT_REASONING_EFFORT: str = os.getenv("LLM_TEXT_REASONING_EFFORT", "").strip()
+OPENAI_TRANSCRIBE_MODEL: str = (
+    os.getenv("OPENAI_TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe").strip()
+    or "gpt-4o-mini-transcribe"
+)
 LLM_TIMEOUT_SECONDS: float = _parse_positive_float_env("LLM_TIMEOUT_SECONDS", 45.0)
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "").strip()
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
@@ -381,6 +394,9 @@ BOT_INFO_SECTIONS: tuple[tuple[str, str], ...] = (
             [
                 "- `!pm [-g group]`: Open the interactive payment UI (with group switcher).",
                 "- `!pm [-g group] [title]` + image: Parse a receipt with AI and open the web splitter.",
+                "- `!pm [-g group] [note]` + audio: Parse an audio clip with AI and preview before confirming.",
+                "- `@bot <free text>` (or reply `@bot` to a text/voice message): Parse natural-language payments with AI and preview before confirming.",
+                "- Voice Message (in a payment channel): Auto-parse spoken payments and preview before confirming.",
                 "- `!pm [-g group] <payers> <owe|payback|pay|paid> <payee> <amount> [-CUR] [sc] [reason]`: Record a payment directly.",
             ]
         ),
