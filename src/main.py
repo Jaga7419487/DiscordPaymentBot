@@ -1,5 +1,7 @@
 import asyncio
+from collections.abc import Mapping
 from functools import wraps
+import re
 from typing import Any
 
 import discord
@@ -20,6 +22,7 @@ from encryption import decrypt_command, encrypt_command
 from firebase_manager import get_firebase_manager
 from payment.group_ui import handle_group_command, handle_groups_command
 from payment.guild_runtime import GuildRuntimeManager, GuildState
+from payment.parsing import find_first_audio_attachment
 from payment.payment_logic import (
     create_user,
     delete_user,
@@ -27,6 +30,7 @@ from payment.payment_logic import (
     init_payment_runtime,
     link_user,
     list_users,
+    natural_language_payment,
     payment_system,
     refetch_payment_record,
     show_logs,
@@ -48,6 +52,63 @@ _DM_REJECT_MSG = "This command can only be used inside a Discord server."
 _ADMIN_REQUIRED_MSG = (
     "You need **Manage Server** or **Administrator** permission to run this command."
 )
+_PAUSED_MSG = (
+    "Bot is currently paused in this server! "
+    "A server admin can run !switch to start it."
+)
+_MENTION_USAGE_HINT = (
+    "Tell me a payment to record, attach an audio clip, or reply to a message with a "
+    "mention (e.g. `@bot alice owes me 50 for lunch`), or run `!pm`."
+)
+_DISCORD_MENTION_RE = re.compile(r"<@!?(\d+)>")
+
+
+class _MessageContextAdapter:
+    """Lightweight context adapter wrapping discord.Message for on_message payment triggers."""
+
+    def __init__(self, message: Any, *, command: str = "mention/voice") -> None:
+        self.message = message
+        self.author = message.author
+        self.channel = message.channel
+        self.guild = message.guild
+        self.command = command
+
+    async def reply(self, *args: Any, **kwargs: Any) -> Any:
+        return await self.message.reply(*args, **kwargs)
+
+    async def send(self, *args: Any, **kwargs: Any) -> Any:
+        return await self.channel.send(*args, **kwargs)
+
+
+def substitute_linked_mentions(
+    text: str, user_discord_map: Mapping[str, str | None] | None
+) -> str:
+    """Replace linked Discord ``<@user>`` mentions with their registered bot usernames."""
+    if not text or not user_discord_map:
+        return text or ""
+    id_to_username: dict[str, str] = {}
+    for username, discord_id in user_discord_map.items():
+        if discord_id is not None:
+            uid_str = str(discord_id).strip()
+            if uid_str and uid_str not in id_to_username:
+                id_to_username[uid_str] = username
+    if not id_to_username:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        return id_to_username.get(match.group(1), match.group(0))
+
+    return _DISCORD_MENTION_RE.sub(_replace, text)
+
+
+def _is_resolved_message(obj: Any) -> bool:
+    if obj is None or isinstance(obj, discord.DeletedReferencedMessage):
+        return False
+    if isinstance(obj, discord.Message):
+        return True
+    return hasattr(obj, "author") and (
+        hasattr(obj, "content") or hasattr(obj, "attachments")
+    )
 
 
 def _guild_channel_label(channel: Any, guild_state: GuildState | None) -> str:
@@ -325,6 +386,172 @@ def create_bot(
         await bot.change_presence(activity=discord.Game(name=BOT_STATUS))
         await asyncio.to_thread(_get_firebase().write_bot_log)
         await start_background_tasks(bot, runtime_manager=_get_runtime())
+
+    @bot.listen("on_message")
+    async def on_nl_payment_message(message: discord.Message) -> None:
+        if getattr(getattr(message, "author", None), "bot", False):
+            return
+        if getattr(message, "guild", None) is None:
+            return
+        raw_content = getattr(message, "content", None) or ""
+        if raw_content.strip().startswith("!"):
+            return
+
+        bot_user = getattr(bot, "user", None)
+        bot_user_id = getattr(bot_user, "id", None)
+        mention_re = (
+            re.compile(rf"<@!?{re.escape(str(bot_user_id))}>")
+            if bot_user_id is not None
+            else None
+        )
+        is_bot_mention = bool(mention_re is not None and mention_re.search(raw_content))
+
+        flags = getattr(message, "flags", None)
+        is_voice_flag = bool(getattr(flags, "voice", False))
+        msg_audio = find_first_audio_attachment(getattr(message, "attachments", None))
+        is_native_voice = is_voice_flag and msg_audio is not None
+
+        if not is_bot_mention and not is_native_voice:
+            return
+
+        ctx = _MessageContextAdapter(message)
+        try:
+            guild_state = await asyncio.to_thread(
+                _get_runtime().get_guild, str(message.guild.id)
+            )
+        except Exception as e:
+            logger.exception("Failed to load guild state for on_message trigger")
+            if is_bot_mention:
+                await notify_error(ctx, e)
+            return
+
+        if not is_bot_mention:
+            # Native Voice Message: silently ignore outside configured/active payment channels.
+            if (
+                not guild_state.setup_complete
+                or guild_state.main_ledger is None
+                or not guild_state.active
+                or message.channel.id not in guild_state.get_allowed_payment_channels()
+            ):
+                return
+
+            caller_username = guild_state.get_username_by_discord_id(message.author.id)
+            try:
+                await natural_language_payment(
+                    bot,
+                    ctx,
+                    _get_runtime(),
+                    text=None,
+                    audio_attachment=msg_audio,
+                    audio_speaker=caller_username,
+                    referenced_text=None,
+                    referenced_speaker=None,
+                    trigger_kind="voice",
+                )
+            except Exception as e:
+                logger.exception("Error in on_message voice payment trigger")
+                await notify_error(ctx, e)
+            return
+
+        # Explicit @bot mention gating (matches !pm command_wrapper verbatim).
+        if not guild_state.setup_complete or guild_state.main_ledger is None:
+            await message.reply(_NOT_SET_UP_MSG)
+            return
+        if not guild_state.active:
+            await message.reply(_PAUSED_MSG)
+            return
+        allowed = guild_state.get_allowed_payment_channels()
+        if message.channel.id not in allowed:
+            main_pay_ch = guild_state.main_ledger.payment_channel_id
+            await message.reply(
+                f"Please input the record in <#{main_pay_ch}> "
+                "or a group's linked payment channel."
+            )
+            return
+
+        assert mention_re is not None
+        cleaned_text = substitute_linked_mentions(
+            mention_re.sub("", raw_content).strip(), guild_state.users
+        )
+        caller_username = guild_state.get_username_by_discord_id(message.author.id)
+
+        audio_att = msg_audio
+        audio_speaker: str | None = caller_username if audio_att is not None else None
+        referenced_text: str | None = None
+        referenced_speaker: str | None = None
+
+        ref = getattr(message, "reference", None)
+        if ref is not None:
+            ref_msg = getattr(ref, "resolved", None)
+            if isinstance(ref_msg, discord.DeletedReferencedMessage):
+                ref_msg = None
+            elif not _is_resolved_message(ref_msg):
+                ref_msg_id = getattr(ref, "message_id", None)
+                if ref_msg_id is not None and hasattr(message.channel, "fetch_message"):
+                    try:
+                        ref_msg = await message.channel.fetch_message(ref_msg_id)
+                    except (discord.NotFound, discord.HTTPException):
+                        ref_msg = None
+                else:
+                    ref_msg = None
+
+            if ref_msg is not None:
+                ref_author = getattr(ref_msg, "author", None)
+                ref_author_id = getattr(ref_author, "id", None)
+                is_cross_user_ref = (
+                    ref_author_id is not None and ref_author_id != message.author.id
+                )
+                ref_speaker = (
+                    guild_state.get_username_by_discord_id(ref_author_id)
+                    if ref_author_id is not None
+                    else None
+                )
+
+                ref_raw_content = getattr(ref_msg, "content", None) or ""
+                ref_stripped = mention_re.sub("", ref_raw_content).strip()
+                ref_clean_text = substitute_linked_mentions(
+                    ref_stripped, guild_state.users
+                )
+
+                if audio_att is None:
+                    ref_audio = find_first_audio_attachment(
+                        getattr(ref_msg, "attachments", None)
+                    )
+                    if ref_audio is not None:
+                        audio_att = ref_audio
+                        if is_cross_user_ref:
+                            audio_speaker = (
+                                ref_speaker if ref_speaker is not None else ""
+                            )
+                            referenced_speaker = ref_speaker
+                        else:
+                            audio_speaker = caller_username
+
+                if ref_clean_text:
+                    referenced_text = ref_clean_text
+                    referenced_speaker = (
+                        ref_speaker if is_cross_user_ref else caller_username
+                    )
+
+        if not cleaned_text and not referenced_text and audio_att is None:
+            await message.reply(_MENTION_USAGE_HINT)
+            return
+
+        try:
+            await natural_language_payment(
+                bot,
+                ctx,
+                _get_runtime(),
+                text=cleaned_text or None,
+                audio_attachment=audio_att,
+                audio_speaker=audio_speaker,
+                referenced_text=referenced_text,
+                referenced_speaker=referenced_speaker,
+                trigger_kind="mention",
+            )
+        except Exception as e:
+            logger.exception("Error in on_message mention payment trigger")
+            await notify_error(ctx, e)
 
     @bot.command(
         name="setup",
