@@ -1,7 +1,7 @@
 import asyncio
 import base64
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 import math
@@ -104,7 +104,7 @@ class ResolvedLLMConfig:
     model: str
     reasoning_effort: str | None
     timeout_seconds: float
-    api_key: str
+    api_key: str = field(repr=False)
 
 
 def normalize_reasoning_effort(value: str | None) -> str | None:

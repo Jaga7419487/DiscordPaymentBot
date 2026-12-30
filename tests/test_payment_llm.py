@@ -206,6 +206,31 @@ def test_resolve_llm_config_fallback_and_validation_errors(monkeypatch):
         resolve_llm_config("text")
 
 
+def test_resolved_llm_config_redacts_api_key_in_repr_and_str(monkeypatch):
+    _clear_llm_env(monkeypatch)
+    secret = "gm-secret-repr-check-42"
+    monkeypatch.setenv("GEMINI_API_KEY", secret)
+
+    cfg = resolve_llm_config("text")
+    assert cfg.api_key == secret
+    assert secret not in repr(cfg)
+    assert secret not in str(cfg)
+    assert cfg == ResolvedLLMConfig(
+        provider="gemini",
+        model=DEFAULT_MODELS["gemini"],
+        reasoning_effort=None,
+        timeout_seconds=45.0,
+        api_key=secret,
+    )
+    assert cfg != ResolvedLLMConfig(
+        provider="gemini",
+        model=DEFAULT_MODELS["gemini"],
+        reasoning_effort=None,
+        timeout_seconds=45.0,
+        api_key="other-key",
+    )
+
+
 def test_extract_receipt_honors_llm_image_env_overrides(monkeypatch):
     _clear_llm_env(monkeypatch)
     monkeypatch.setenv("LLM_PROVIDER", "gemini")
