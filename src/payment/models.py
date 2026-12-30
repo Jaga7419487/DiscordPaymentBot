@@ -60,6 +60,8 @@ class AcquireResult:
     allows_edit: bool
     cancelled: bool = False
     timed_out: bool = False
+    handled: bool = False
+    command_text_override: str | None = None
 
 
 @dataclass
