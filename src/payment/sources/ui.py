@@ -43,15 +43,19 @@ class UISource:
         ctx: Any,
         *,
         prev_draft: PaymentDraft | None = None,
+        status_message: Any = None,
+        source_note: str | None = None,
     ) -> AcquireResult:
         users = self.ledger.users
         if not users:
-            await ctx.reply(
-                B(
-                    "No registered users in this ledger yet. "
-                    "Run !create <name> [@user] in the main payment channel first."
-                )
+            no_users_msg = B(
+                "No registered users in this ledger yet. "
+                "Run !create <name> [@user] in the main payment channel first."
             )
+            if status_message is not None:
+                await status_message.edit(content=no_users_msg, view=None, embed=None)
+            else:
+                await ctx.reply(no_users_msg)
             return AcquireResult(
                 drafts=[],
                 errors=[],
@@ -63,28 +67,32 @@ class UISource:
         is_main = getattr(self.ledger, "is_main", ledger_id == "main")
         base_currency = getattr(self.ledger, "base_currency", UNIFIED_CURRENCY)
 
+        candidate_kwargs: dict[str, Any] = {
+            "user_discord_map": self.user_discord_map,
+            "base_currency": base_currency,
+            "scopes": self.scopes,
+            "ledger_id": ledger_id,
+            "ledger_name": ledger_name,
+            "is_main": is_main,
+        }
+        if source_note is not None:
+            candidate_kwargs["source_note"] = source_note
         scope_kwargs = _filter_supported_kwargs(
             self.input_view_cls,
-            {
-                "user_discord_map": self.user_discord_map,
-                "base_currency": base_currency,
-                "scopes": self.scopes,
-                "ledger_id": ledger_id,
-                "ledger_name": ledger_name,
-                "is_main": is_main,
-            },
+            candidate_kwargs,
         )
 
         if prev_draft is None:
             menu = self.input_view_cls(ctx.author.id, users, **scope_kwargs)
         else:
+            amount_str = "0" if prev_draft.amount == 0 else str(prev_draft.amount)
             menu = self.input_view_cls(
                 ctx.author.id,
                 users,
                 prev_draft.ppl_to_pay,
                 prev_draft.operation_owe,
                 prev_draft.ppl_get_paid,
-                str(prev_draft.amount),
+                amount_str,
                 prev_draft.service_charge,
                 prev_draft.currency,
                 prev_draft.reason,
@@ -92,7 +100,13 @@ class UISource:
             )
 
         menu.update_description()
-        menu.message = await ctx.reply(view=menu, embed=menu.embed_text)
+        if status_message is not None:
+            edited = await status_message.edit(
+                content=None, view=menu, embed=menu.embed_text
+            )
+            menu.message = edited if edited is not None else status_message
+        else:
+            menu.message = await ctx.reply(view=menu, embed=menu.embed_text)
         await menu.wait()
 
         if menu.cancelled:
