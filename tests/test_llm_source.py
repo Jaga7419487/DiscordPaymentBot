@@ -1080,7 +1080,10 @@ def test_llm_source_zero_single_partial_and_batch_flows() -> None:
         assert len(captured_batch_views) == 1
         mixed_bv = captured_batch_views[0]
         assert len(mixed_bv.drafts) == 1
-        assert any("entry 2" in w.lower() and "amount" in w.lower() for w in mixed_bv.warnings)
+        assert any(
+            "skipped parsed item #2" in w.lower() and "amount" in w.lower()
+            for w in mixed_bv.warnings
+        )
         assert "⚠️" in (mixed_bv.embed_text.description or "")
         assert len(res_mixed.drafts) == 1
         assert res_mixed.allows_edit is False
@@ -1447,3 +1450,91 @@ def test_llm_source_export_and_import_isolation() -> None:
         check=True,
     )
     assert proc.stdout.strip() == "OK"
+
+
+def test_llm_source_mixed_batch_warning_indices_match_displayed_payments() -> None:
+    async def _run() -> None:
+        guild_state = _make_guild_state()
+        main_ledger = guild_state.main_ledger
+        assert main_ledger is not None
+        scopes = guild_state.build_scopes_for_discord_user(100)
+
+        captured_views: list[ConfirmBatchView] = []
+
+        class AutoConfirmBatchView(ConfirmBatchView):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                captured_views.append(self)
+
+            async def wait(self) -> bool:
+                self.confirmed = True
+                return False
+
+        async def parser(**kwargs: Any) -> PaymentParseResult:
+            return _make_parse_result(
+                [
+                    # Raw item #1: incomplete (missing amount) -> skipped
+                    ParsedPaymentEntry(
+                        ppl_to_pay=["charlie"],
+                        operation="owe",
+                        ppl_get_paid="jaga",
+                        amount=None,
+                        reason="drinks",
+                    ),
+                    # Raw item #2: valid with warning (unknown user 'ghost' dropped) -> displayed as Payment #1
+                    ParsedPaymentEntry(
+                        ppl_to_pay=["alice", "ghost"],
+                        operation="owe",
+                        ppl_get_paid="jaga",
+                        amount=50.0,
+                        reason="coffee",
+                    ),
+                    # Raw item #3: valid without warning -> displayed as Payment #2
+                    ParsedPaymentEntry(
+                        ppl_to_pay=["bob"],
+                        operation="owe",
+                        ppl_get_paid="jaga",
+                        amount=80.0,
+                        reason="lunch",
+                    ),
+                ]
+            )
+
+        ctx = FakeContext(
+            author_id=100,
+            content="@bot charlie drinks, alice and ghost 50 coffee, bob 80 lunch",
+        )
+        source = LLMSource(
+            main_ledger,
+            guild_state=guild_state,
+            scopes=scopes,
+            confirm_batch_view_cls=AutoConfirmBatchView,
+            parser=parser,
+        )
+        res = await source.acquire(
+            ctx,
+            text="charlie drinks, alice and ghost 50 coffee, bob 80 lunch",
+        )
+
+        assert len(res.drafts) == 2
+        assert len(captured_views) == 1
+        bv = captured_views[0]
+        desc = bv.embed_text.description or ""
+        assert "1. alice owe jaga $50 (coffee)" in desc
+        assert "2. bob owe jaga $80 (lunch)" in desc
+
+        assert any(
+            w.startswith("Payment #1:") and "ghost" in w for w in bv.warnings
+        ), f"Expected Payment #1 warning for 'ghost', got: {bv.warnings!r}"
+        assert not any(
+            w.startswith("Entry 2:") or w.startswith("Payment #2:")
+            for w in bv.warnings
+        ), f"Warning misidentified displayed payment #2: {bv.warnings!r}"
+        assert any(
+            w.startswith("Skipped parsed item #1:") and "missing amount" in w
+            for w in bv.warnings
+        ), f"Expected Skipped parsed item #1 warning, got: {bv.warnings!r}"
+        assert "⚠️ Payment #1:" in desc
+        assert "⚠️ Skipped parsed item #1:" in desc
+
+    asyncio.run(_run())

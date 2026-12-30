@@ -695,6 +695,7 @@ class PaymentPipeline:
         available_scopes: list[dict] | None = None,
         runtime_manager: Any = None,
         receipt_starter: Callable[..., Awaitable[None]] | None = None,
+        command_text_override: str | None = None,
     ) -> None:
         """Validate acquired drafts against live guild/ledger state and execute the batch."""
         if result.handled:
@@ -845,7 +846,8 @@ class PaymentPipeline:
             ledger_name=target_ledger_name,
             is_main=target_is_main,
         )
-        command_text = result.command_text_override or ctx.message.content
+        effective_override = result.command_text_override or command_text_override
+        command_text = effective_override or ctx.message.content
         meta = BatchMetadata(
             author_id=ctx.author.id,
             author_name=ctx.author.name,
@@ -882,6 +884,7 @@ class PaymentPipeline:
                     None if live_guild_state is not None else available_scopes
                 ),
                 runtime_manager=runtime_manager,
+                command_text_override=effective_override,
             )
 
         async def _handle_warnings(warnings: list[str]) -> None:
@@ -917,6 +920,7 @@ class PaymentPipeline:
         runtime_manager: Any = None,
         llm_source_factory: Callable[..., Any] | None = None,
         llm_parser: Any = None,
+        command_text_override: str | None = None,
     ) -> None:
         """Route a Discord !pm invocation through acquisition, preparation, and batch execution."""
         explicit_target: str | None = None
@@ -1052,6 +1056,7 @@ class PaymentPipeline:
             available_scopes=available_scopes,
             runtime_manager=runtime_manager,
             receipt_starter=receipt_starter,
+            command_text_override=command_text_override,
         )
 
     async def run_nl_payment(

@@ -658,9 +658,12 @@ class InputView(discord.ui.View):
         )
         note_block = _render_source_note_lines(self.source_note)
         if note_block:
-            self.embed_text.description = f"{base_description}\n{note_block}"
+            description = f"{base_description}\n{note_block}"
         else:
-            self.embed_text.description = base_description
+            description = base_description
+        if len(description) > 4096:
+            description = description[:4093].rstrip() + "..."
+        self.embed_text.description = description
         self.enter_btn.disabled = not self.correct_input()
 
     async def on_timeout(self) -> None:
@@ -669,6 +672,8 @@ class InputView(discord.ui.View):
         try:
             if self.message is not None:
                 await self.message.edit(view=self)
+        except discord.HTTPException:
+            pass
         finally:
             self.stop()
 
@@ -775,7 +780,7 @@ class ConfirmBatchView(discord.ui.View):
     def _format_draft_line(self, index: int, draft: PaymentDraft) -> str:
         operation = "owe" if draft.operation_owe else "pay back"
         amount_str = _format_draft_amount(draft.amount)
-        reason = (draft.reason or "").strip()
+        reason = re.sub(r"\s+", " ", draft.reason or "").strip()
         if reason:
             if reason[0] in "(（" and reason[-1] in "）)":
                 reason_text = f" {reason}"
@@ -888,6 +893,8 @@ class ConfirmBatchView(discord.ui.View):
         try:
             if self.message is not None:
                 await self.message.edit(view=self)
+        except discord.HTTPException:
+            pass
         finally:
             self.stop()
 

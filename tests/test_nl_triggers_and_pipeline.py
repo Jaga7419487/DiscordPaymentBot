@@ -702,6 +702,8 @@ def test_pm_with_audio_attachment_routes_to_llm_and_edit_skips_llm():
     assert len(payment_logs) == 2
     assert payment_logs[0]["command"] == "!pm (audio) bob欠我150蚊食飯"
     assert payment_logs[0]["source_message_id"] == 881001
+    assert payment_logs[1]["command"] == "!pm (audio) bob欠我150蚊食飯"
+    assert payment_logs[1]["source_message_id"] == 881001
 
     # !pm -g japan + audio locks explicit_target="japan" even if LLM tries target_group="server"
     japan_parser_calls: list[dict[str, Any]] = []
@@ -1960,3 +1962,224 @@ def test_nl_batch_confirm_undo_and_pm_audio_and_ui_mid_preview_pause():
         for r in ctx_audio_pause.replies
     )
 
+
+def test_edit_preserves_command_text_override_for_voice_and_pm_audio():
+    def llm_source_factory(ledger: Any, **kwargs: Any) -> LLMSource:
+        return LLMSource(
+            ledger,
+            http_client_factory=lambda **_: FakeAsyncClient(),
+            **kwargs,
+        )
+
+    # 1) Native Voice Message (content="") -> confirm -> Edit -> Edit again preserves "[voice] ..."
+    repo_voice = _make_repo()
+    mgr_voice = GuildRuntimeManager(repo_voice)
+    gs_voice = mgr_voice.get_guild(GUILD_ID)
+    pay_ch = FakeChannel(MAIN_PAY_CH, "payments")
+    log_ch = FakeChannel(MAIN_LOG_CH, "pay-log")
+    bot = FakeBotStub({MAIN_PAY_CH: pay_ch, MAIN_LOG_CH: log_ch})
+
+    voice_llm_calls = 0
+
+    async def voice_parser(**kwargs: Any) -> PaymentParseResult:
+        nonlocal voice_llm_calls
+        voice_llm_calls += 1
+        return _make_parse_result(
+            [
+                ParsedPaymentEntry(
+                    ppl_to_pay=["bob"],
+                    operation="owe",
+                    ppl_get_paid="alice",
+                    amount=75.0,
+                    currency="HKD",
+                    reason="taxi",
+                )
+            ],
+            transcript="bob欠我75蚊搭的士",
+        )
+
+    voice_inputs: list[dict[str, Any]] = []
+    voice_undos: list[Any] = []
+    voice_pipe = PaymentPipeline(
+        gs_voice.main_ledger,
+        repo_voice,
+        exchange_fn=lambda cur, amt, *, to_cur="HKD": (amt, 1.0),
+        input_view_cls=_make_scripted_input_view(
+            calls_log=voice_inputs,
+            actions=[
+                {"mode": "confirm"},
+                {"mode": "confirm", "amount_text": "95"},
+                {"mode": "confirm", "amount_text": "100"},
+            ],
+        ),
+        undo_view_cls=_make_scripted_undo_view(
+            views_log=voice_undos,
+            actions=["edit", "edit", "none"],
+            undo_user="alice",
+        ),
+    )
+    ctx_voice = FakeContext(
+        content="",
+        author=FakeAuthor(ALICE_ID, "alice_dc"),
+        channel=pay_ch,
+        guild=SimpleNamespace(id=GUILD_ID),
+        msg_id=890001,
+        attachments=[_make_audio_attachment()],
+    )
+    asyncio.run(
+        voice_pipe.run_nl_payment(
+            bot,
+            ctx_voice,
+            audio_attachment=ctx_voice.message.attachments[0],
+            trigger_kind="voice",
+            guild_state=gs_voice,
+            runtime_manager=mgr_voice,
+            llm_source_factory=llm_source_factory,
+            llm_parser=voice_parser,
+        )
+    )
+    assert voice_llm_calls == 1
+    assert len(voice_inputs) == 3
+    assert gs_voice.main_ledger.records == {"alice": 100.0, "bob": -100.0, "tom": 0.0}
+    voice_pay_logs = [log for log in repo_voice.guild_logs if log["type"] == "payment"]
+    assert len(voice_pay_logs) == 3
+    assert [log["command"] for log in voice_pay_logs] == [
+        "[voice] bob欠我75蚊搭的士",
+        "[voice] bob欠我75蚊搭的士",
+        "[voice] bob欠我75蚊搭的士",
+    ]
+
+    # 2) Bare "!pm" + audio -> confirm -> Edit preserves "!pm (audio) ..." (not plain "!pm")
+    repo_pm = _make_repo()
+    mgr_pm = GuildRuntimeManager(repo_pm)
+    gs_pm = mgr_pm.get_guild(GUILD_ID)
+    pm_llm_calls = 0
+
+    async def pm_audio_parser(**kwargs: Any) -> PaymentParseResult:
+        nonlocal pm_llm_calls
+        pm_llm_calls += 1
+        return _make_parse_result(
+            [
+                ParsedPaymentEntry(
+                    ppl_to_pay=["bob"],
+                    operation="owe",
+                    ppl_get_paid="alice",
+                    amount=120.0,
+                    currency="HKD",
+                    reason="dinner",
+                )
+            ],
+            transcript="bob欠我120蚊食飯",
+        )
+
+    pm_inputs: list[dict[str, Any]] = []
+    pm_undos: list[Any] = []
+    pm_pipe = PaymentPipeline(
+        gs_pm.main_ledger,
+        repo_pm,
+        exchange_fn=lambda cur, amt, *, to_cur="HKD": (amt, 1.0),
+        input_view_cls=_make_scripted_input_view(
+            calls_log=pm_inputs,
+            actions=[
+                {"mode": "confirm"},
+                {"mode": "confirm", "amount_text": "140"},
+            ],
+        ),
+        undo_view_cls=_make_scripted_undo_view(
+            views_log=pm_undos,
+            actions=["edit", "none"],
+            undo_user="alice",
+        ),
+    )
+    ctx_pm = FakeContext(
+        content="!pm",
+        author=FakeAuthor(ALICE_ID, "alice_dc"),
+        channel=pay_ch,
+        guild=SimpleNamespace(id=GUILD_ID),
+        msg_id=890002,
+        attachments=[_make_audio_attachment()],
+    )
+    asyncio.run(
+        pm_pipe.run_pm_command(
+            bot,
+            ctx_pm,
+            guild_state=gs_pm,
+            runtime_manager=mgr_pm,
+            llm_source_factory=llm_source_factory,
+            llm_parser=pm_audio_parser,
+        )
+    )
+    assert pm_llm_calls == 1
+    assert len(pm_inputs) == 2
+    assert gs_pm.main_ledger.records == {"alice": 140.0, "bob": -140.0, "tom": 0.0}
+    pm_pay_logs = [log for log in repo_pm.guild_logs if log["type"] == "payment"]
+    assert len(pm_pay_logs) == 2
+    assert [log["command"] for log in pm_pay_logs] == [
+        "!pm (audio) bob欠我120蚊食飯",
+        "!pm (audio) bob欠我120蚊食飯",
+    ]
+
+    # 3) Bare "@bot" reply-to-audio -> confirm -> Edit preserves "@bot (audio) ..."
+    repo_reply = _make_repo()
+    mgr_reply = GuildRuntimeManager(repo_reply)
+    gs_reply = mgr_reply.get_guild(GUILD_ID)
+    reply_inputs: list[dict[str, Any]] = []
+    reply_undos: list[Any] = []
+    reply_pipe = PaymentPipeline(
+        gs_reply.main_ledger,
+        repo_reply,
+        exchange_fn=lambda cur, amt, *, to_cur="HKD": (amt, 1.0),
+        input_view_cls=_make_scripted_input_view(
+            calls_log=reply_inputs,
+            actions=[
+                {"mode": "confirm"},
+                {"mode": "confirm", "amount_text": "60"},
+            ],
+        ),
+        undo_view_cls=_make_scripted_undo_view(
+            views_log=reply_undos,
+            actions=["edit", "none"],
+            undo_user="alice",
+        ),
+    )
+
+    async def reply_audio_parser(**kwargs: Any) -> PaymentParseResult:
+        return _make_parse_result(
+            [
+                ParsedPaymentEntry(
+                    ppl_to_pay=["bob"],
+                    operation="owe",
+                    ppl_get_paid="alice",
+                    amount=50.0,
+                    currency="HKD",
+                    reason="coffee",
+                )
+            ],
+            transcript="bob欠我50蚊咖啡",
+        )
+
+    ctx_reply = FakeContext(
+        content=f"<@{BOT_USER_ID}>",
+        author=FakeAuthor(ALICE_ID, "alice_dc"),
+        channel=pay_ch,
+        guild=SimpleNamespace(id=GUILD_ID),
+        msg_id=890003,
+    )
+    asyncio.run(
+        reply_pipe.run_nl_payment(
+            bot,
+            ctx_reply,
+            audio_attachment=_make_audio_attachment(),
+            trigger_kind="mention",
+            guild_state=gs_reply,
+            runtime_manager=mgr_reply,
+            llm_source_factory=llm_source_factory,
+            llm_parser=reply_audio_parser,
+        )
+    )
+    reply_pay_logs = [log for log in repo_reply.guild_logs if log["type"] == "payment"]
+    assert len(reply_pay_logs) == 2
+    assert [log["command"] for log in reply_pay_logs] == [
+        "@bot (audio) bob欠我50蚊咖啡",
+        "@bot (audio) bob欠我50蚊咖啡",
+    ]

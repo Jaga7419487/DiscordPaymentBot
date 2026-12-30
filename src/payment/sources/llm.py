@@ -1006,17 +1006,17 @@ class LLMSource:
         # Sub-case 2c: 2+ valid, or 1 valid + skipped warnings -> ConfirmBatchView
         valid_drafts = [entry.to_payment_draft() for _, entry in valid_items]
         batch_warnings: list[str] = []
-        for idx, entry in valid_items:
+        for display_idx, (_, entry) in enumerate(valid_items, start=1):
             for warning in entry.warnings:
-                batch_warnings.append(f"Entry {idx}: {warning}")
-        for idx, entry in incomplete_items:
+                batch_warnings.append(f"Payment #{display_idx}: {warning}")
+        for orig_idx, entry in incomplete_items:
             detail_parts: list[str] = []
             if entry.missing_fields:
                 detail_parts.append(f"missing {', '.join(entry.missing_fields)}")
             if entry.warnings:
                 detail_parts.append("; ".join(entry.warnings))
             detail = " — ".join(detail_parts) if detail_parts else "incomplete details"
-            batch_warnings.append(f"Skipped entry {idx}: {detail}")
+            batch_warnings.append(f"Skipped parsed item #{orig_idx}: {detail}")
 
         batch_source_note = _build_source_note(
             transcript=batch.transcript,

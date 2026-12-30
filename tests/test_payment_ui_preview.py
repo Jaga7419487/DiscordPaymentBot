@@ -617,3 +617,105 @@ def test_ui_modules_import_isolation() -> None:
         check=True,
     )
     assert proc.stdout.strip() == "OK"
+
+
+def test_input_view_clamps_description_to_4096_chars_with_source_note() -> None:
+    async def _run() -> None:
+        long_reason = "r" * 4000
+        long_note = '🎙️ Heard: "' + ("語" * 200) + '"'
+        view = InputView(
+            100,
+            ["jaga", "larry", "tom"],
+            pay_text="larry",
+            owe=True,
+            paid_text="jaga",
+            amount="50",
+            reason=long_reason,
+            source_note=long_note,
+        )
+        desc = view.embed_text.description or ""
+        assert len(desc) <= 4096
+        assert desc.endswith("...")
+
+        # Re-calling update_description after mutating reason also stays <= 4096
+        view.reason = "z" * 4100
+        view.update_description()
+        desc2 = view.embed_text.description or ""
+        assert len(desc2) <= 4096
+        assert desc2.endswith("...")
+
+    asyncio.run(_run())
+
+
+def test_views_on_timeout_swallow_http_exceptions_and_still_stop() -> None:
+    class FailingEditMessage:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+            self.edit_attempts = 0
+
+        async def edit(self, **kwargs: Any):
+            self.edit_attempts += 1
+            raise self._exc
+
+    async def _run() -> None:
+        errors = [
+            discord.NotFound(
+                SimpleNamespace(status=404, reason="Not Found"), "Unknown Message"
+            ),
+            discord.HTTPException(
+                SimpleNamespace(status=500, reason="Internal Server Error"),
+                "Server Error",
+            ),
+        ]
+        drafts = [PaymentDraft("alice", True, "jaga", 50.0, False, "HKD", "coffee")]
+
+        for exc in errors:
+            input_view = InputView(100, ["jaga", "larry", "tom"])
+            failing_msg = FailingEditMessage(exc)
+            input_view.message = failing_msg
+            await input_view.on_timeout()
+            assert failing_msg.edit_attempts == 1
+            assert all(item.disabled for item in input_view.children)
+            assert input_view.is_finished() is True
+
+            batch_view = ConfirmBatchView(100, drafts)
+            failing_batch_msg = FailingEditMessage(exc)
+            batch_view.message = failing_batch_msg
+            await batch_view.on_timeout()
+            assert failing_batch_msg.edit_attempts == 1
+            assert all(item.disabled for item in batch_view.children)
+            assert batch_view.is_finished() is True
+
+    asyncio.run(_run())
+
+
+def test_confirm_batch_view_collapses_embedded_newlines_in_reason() -> None:
+    async def _run() -> None:
+        drafts = [
+            PaymentDraft(
+                "alice",
+                True,
+                "jaga",
+                50.0,
+                False,
+                "HKD",
+                "dinner\n\twith\r\nfriends   tonight",
+            ),
+            PaymentDraft(
+                "bob",
+                True,
+                "jaga",
+                80.0,
+                False,
+                "HKD",
+                "(hotpot\nparty)",
+            ),
+        ]
+        view = ConfirmBatchView(100, drafts, base_currency="HKD")
+        lines = (view.embed_text.description or "").splitlines()
+        assert lines == [
+            "1. alice owe jaga $50 (dinner with friends tonight)",
+            "2. bob owe jaga $80 (hotpot party)",
+        ]
+
+    asyncio.run(_run())
