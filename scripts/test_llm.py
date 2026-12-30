@@ -27,7 +27,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="provider",
         help=(
             "Provider to test (gemini, openai, deepseek). Repeatable. "
-            "Defaults to LLM_PROVIDER env var or 'gemini'."
+            "Defaults to LLM_IMAGE_PROVIDER, LLM_PROVIDER env var, or 'gemini'."
         ),
     )
     parser.add_argument(
@@ -46,7 +46,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     args = parser.parse_args(argv)
     if not args.provider:
-        default_provider = (os.getenv("LLM_PROVIDER") or "gemini").strip() or "gemini"
+        default_provider = (
+            (os.getenv("LLM_IMAGE_PROVIDER") or "").strip()
+            or (os.getenv("LLM_PROVIDER") or "").strip()
+            or "gemini"
+        )
         args.provider = [default_provider]
     return args
 
