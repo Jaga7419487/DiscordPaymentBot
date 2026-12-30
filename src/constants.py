@@ -23,7 +23,6 @@ def _parse_optional_int_env(name: str) -> int | None:
 
 
 # bot
-INIT_STATE = os.getenv("INIT_STATE", "false").lower() == "true"
 BOT_KEY = os.getenv("BOT_KEY")
 PAYMENT_CHANNEL_ID: int | None = _parse_optional_int_env("PAYMENT_CHANNEL_ID")
 LOG_CHANNEL_ID: int | None = _parse_optional_int_env("LOG_CHANNEL_ID")
