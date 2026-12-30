@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import get_args
 
 import pytest
 
@@ -29,12 +30,16 @@ from payment.models import (
     PreparedPayment,
 )
 from payment.parsing import (
+    AUDIO_EXTENSIONS,
     IMAGE_EXTENSIONS,
+    MAX_AUDIO_BYTES,
+    find_first_audio_attachment,
     find_first_image_attachment,
     parse_optional_args,
     parse_payment_cmd,
+    resolve_audio_mime_type,
 )
-from payment.router import classify, extract_title_hint
+from payment.router import SourceKind, classify, extract_group_flag, extract_title_hint
 
 
 @pytest.mark.parametrize(
@@ -62,6 +67,39 @@ def test_classify_all_spec_cases(content, has_image, has_prev, expected):
         else None
     )
     assert classify(content, has_image=has_image, prev_draft=prev) == expected
+
+
+@pytest.mark.parametrize(
+    ("content", "has_image", "has_audio", "has_prev", "expected"),
+    [
+        ("!pm", False, True, False, "audio"),
+        ("!pm dinner", False, True, False, "audio"),
+        ("!pm dinner at ichiran", False, True, False, "audio"),
+        ("!pm alice owe bob 50", False, True, False, "text"),
+        ("!pm\njaga owe larry 80", False, True, False, "text"),
+        ("!pm", True, True, False, "image"),
+        ("!pm", False, True, True, "ui"),
+    ],
+)
+def test_classify_audio_cases(content, has_image, has_audio, has_prev, expected):
+    prev = (
+        PaymentDraft("jaga", False, "larry", 10.0, False, "HKD", "")
+        if has_prev
+        else None
+    )
+    assert (
+        classify(content, has_image=has_image, has_audio=has_audio, prev_draft=prev)
+        == expected
+    )
+
+
+def test_source_kind_and_group_flag_with_audio():
+    assert get_args(SourceKind) == ("text", "image", "audio", "ui")
+    assert classify(extract_group_flag("!pm -g japan")[1], has_audio=True) == "audio"
+    assert (
+        classify(extract_group_flag("!pm -g japan dinner")[1], has_audio=True)
+        == "audio"
+    )
 
 
 def test_extract_title_hint():
@@ -123,6 +161,80 @@ def test_find_first_image_attachment():
     assert find_first_image_attachment([pdf]) is None
     assert find_first_image_attachment([]) is None
     assert find_first_image_attachment(None) is None
+
+
+def test_find_first_audio_attachment_and_mime_normalization():
+    assert AUDIO_EXTENSIONS == frozenset(
+        {".ogg", ".opus", ".mp3", ".m4a", ".wav", ".webm", ".flac", ".aac"}
+    )
+    assert MAX_AUDIO_BYTES == 15 * 1024 * 1024
+    pdf = SimpleNamespace(content_type="application/pdf", filename="voice.ogg")
+    voice = SimpleNamespace(content_type="audio/ogg; codecs=opus", filename="voice-message.ogg")
+    app_ogg = SimpleNamespace(content_type="application/ogg", filename="clip.bin")
+    oct_m4a = SimpleNamespace(content_type="application/octet-stream", filename="NOTE.M4A")
+    mp4_vid = SimpleNamespace(content_type="video/mp4", filename="video.mp4")
+
+    assert find_first_audio_attachment([pdf, mp4_vid, voice]) is voice
+    assert find_first_audio_attachment([app_ogg]) is app_ogg
+    assert find_first_audio_attachment([oct_m4a]) is oct_m4a
+    assert find_first_audio_attachment([pdf, mp4_vid]) is None
+
+    assert resolve_audio_mime_type("audio/ogg; codecs=opus", None, "voice.ogg") == "audio/ogg"
+    assert resolve_audio_mime_type(None, "application/ogg", "clip.bin") == "audio/ogg"
+    assert resolve_audio_mime_type("audio/x-m4a", None, "a.m4a") == "audio/m4a"
+    assert resolve_audio_mime_type("application/octet-stream", None, "clip.mp3") == "audio/mpeg"
+    assert resolve_audio_mime_type(None, None, "unknown.bin") == "audio/ogg"
+
+
+def test_audio_attachment_and_mime_edge_cases():
+    no_ct_opus = SimpleNamespace(content_type=None, filename="voice.opus")
+    blank_ct_flac = SimpleNamespace(content_type="   ", filename="clip.FLAC")
+    param_only_ct = SimpleNamespace(content_type="; codecs=opus", filename="note.wav")
+    app_ogg_param = SimpleNamespace(content_type="application/ogg; codecs=opus", filename="x.bin")
+    audio_no_filename = SimpleNamespace(content_type="audio/mpeg", filename=None)
+    img_with_mp3_ext = SimpleNamespace(content_type="image/png", filename="fake.mp3")
+    oct_txt = SimpleNamespace(content_type="application/octet-stream", filename="readme.txt")
+
+    assert find_first_audio_attachment(None) is None
+    assert find_first_audio_attachment([]) is None
+    assert find_first_audio_attachment([no_ct_opus]) is no_ct_opus
+    assert find_first_audio_attachment([blank_ct_flac]) is blank_ct_flac
+    assert find_first_audio_attachment([param_only_ct]) is param_only_ct
+    assert find_first_audio_attachment([app_ogg_param]) is app_ogg_param
+    assert find_first_audio_attachment([audio_no_filename]) is audio_no_filename
+    assert find_first_audio_attachment([img_with_mp3_ext, oct_txt]) is None
+
+    # Alias normalizations from Spec §7.3
+    assert resolve_audio_mime_type("audio/x-wav", None, "a.bin") == "audio/wav"
+    assert resolve_audio_mime_type("audio/mp4", None, "a.bin") == "audio/m4a"
+    assert resolve_audio_mime_type("audio/x-flac", None, "a.bin") == "audio/flac"
+    assert resolve_audio_mime_type("application/ogg; codecs=opus", None, "a.bin") == "audio/ogg"
+
+    # Precedence: response_ct > attachment_ct > filename extension > default
+    assert resolve_audio_mime_type("audio/wav", "audio/ogg", "a.mp3") == "audio/wav"
+    assert (
+        resolve_audio_mime_type("application/octet-stream", "audio/webm; codecs=opus", "clip.mp3")
+        == "audio/webm"
+    )
+    assert resolve_audio_mime_type("text/plain", "audio/x-wav", "clip.mp3") == "audio/wav"
+    assert resolve_audio_mime_type("audio/; foo=bar", None, "clip.opus") == "audio/opus"
+
+    # Complete extension fallback table
+    expected_ext_mimes = {
+        "a.ogg": "audio/ogg",
+        "a.opus": "audio/opus",
+        "a.mp3": "audio/mpeg",
+        "a.m4a": "audio/m4a",
+        "a.wav": "audio/wav",
+        "a.webm": "audio/webm",
+        "a.flac": "audio/flac",
+        "a.AAC": "audio/aac",
+    }
+    for fname, expected_mime in expected_ext_mimes.items():
+        assert resolve_audio_mime_type(None, None, fname) == expected_mime
+
+    assert resolve_audio_mime_type(None, None, None) == "audio/ogg"
+    assert resolve_audio_mime_type(None, None, "") == "audio/ogg"
 
 
 def test_currency_exchange_and_process_amount(monkeypatch):
