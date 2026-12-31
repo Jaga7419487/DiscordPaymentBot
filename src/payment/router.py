@@ -4,16 +4,17 @@ from typing import Literal
 
 from payment.models import PaymentDraft
 
-SourceKind = Literal["text", "image", "ui"]
+SourceKind = Literal["text", "image", "audio", "ui"]
 
 
 def classify(
     content: str,
     *,
     has_image: bool = False,
+    has_audio: bool = False,
     prev_draft: PaymentDraft | None = None,
 ) -> SourceKind:
-    """Classify a !pm message into text, image, or ui input mode."""
+    """Classify a !pm message into text, image, audio, or ui input mode."""
     if prev_draft is not None:
         return "ui"
 
@@ -26,6 +27,8 @@ def classify(
 
     if has_image:
         return "image"
+    if has_audio:
+        return "audio"
     return "ui"
 
 

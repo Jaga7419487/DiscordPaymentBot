@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from typing import Any
+from typing import Any, Literal
 
 from config_logger import get_logger
 from constants import APP_PUBLIC_URL, LOG_SHOW_NUMBER, TIMEZONE
@@ -42,6 +42,7 @@ __all__ = [
     "unlink_user",
     "start_receipt_image_flow",
     "payment_system",
+    "natural_language_payment",
 ]
 
 _MAX_DISCORD_MSG_LEN = 2000
@@ -510,4 +511,46 @@ async def payment_system(
         guild_state=guild_state,
         available_scopes=scopes,
         runtime_manager=mgr,
+    )
+
+
+async def natural_language_payment(
+    bot: Any,
+    ctx: Any,
+    runtime_manager: GuildRuntimeManager | None = None,
+    *,
+    text: str | None = None,
+    audio_attachment: Any = None,
+    audio_speaker: str | None = None,
+    referenced_text: str | None = None,
+    referenced_speaker: str | None = None,
+    trigger_kind: Literal["mention", "voice"] = "mention",
+    llm_parser: Any = None,
+) -> None:
+    """Process a natural-language @bot mention or voice payment through PaymentPipeline."""
+    mgr = runtime_manager if runtime_manager is not None else get_runtime_manager()
+    guild_state = await asyncio.to_thread(mgr.get_guild, str(ctx.guild.id))
+    if not guild_state.setup_complete or guild_state.main_ledger is None:
+        await ctx.reply(B(_NOT_SET_UP_MSG))
+        return
+
+    scopes = guild_state.build_scopes_for_discord_user(ctx.author.id)
+    pipeline = PaymentPipeline(
+        guild_state.main_ledger,
+        mgr.repo,
+        task_tracker=track_background_task,
+    )
+    await pipeline.run_nl_payment(
+        bot,
+        ctx,
+        text=text,
+        audio_attachment=audio_attachment,
+        audio_speaker=audio_speaker,
+        referenced_text=referenced_text,
+        referenced_speaker=referenced_speaker,
+        trigger_kind=trigger_kind,
+        guild_state=guild_state,
+        available_scopes=scopes,
+        runtime_manager=mgr,
+        llm_parser=llm_parser,
     )
