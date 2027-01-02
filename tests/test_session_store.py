@@ -605,6 +605,10 @@ def test_invalid_session_id_rejected_across_store_methods(bad_id):
     with pytest.raises(SessionNotFoundError):
         store.get_session(bad_id)
     with pytest.raises(SessionNotFoundError):
+        store.get_cached_session(bad_id)
+    with pytest.raises(SessionNotFoundError):
+        store.flush_deferred_session(bad_id)
+    with pytest.raises(SessionNotFoundError):
         store.claim_for_submit(bad_id)
     with pytest.raises(SessionNotFoundError):
         store.mark_ready(bad_id, payload={"title": "X", "items": []}, llm_meta={})
@@ -637,3 +641,202 @@ def test_session_store_does_not_import_firebase_manager():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def _create_quick_web_sample(
+    store: SessionStore,
+    session_id: str = "qw-1",
+    *,
+    defer_persist: bool = True,
+) -> dict:
+    return store.create_session(
+        session_id=session_id,
+        discord_info={
+            "userId": "635760265975169044",
+            "userName": "jaga",
+            "channelId": "878318098896281650",
+            "messageId": "1455212140129685574",
+        },
+        image_url=None,
+        users=["jaga", "larry", "741"],
+        default_payer="jaga",
+        title_hint="",
+        guild_id="999888777",
+        default_ledger_id="main",
+        scopes=[
+            {
+                "ledgerId": "main",
+                "name": "server",
+                "isMain": True,
+                "baseCurrency": "HKD",
+                "users": ["jaga", "larry", "741"],
+                "defaultPayer": "jaga",
+            }
+        ],
+        status="READY",
+        mode="quick_web",
+        defer_persist=defer_persist,
+    )
+
+
+def test_create_quick_web_session_deferred_persist_zero_firestore_write_until_flush():
+    store, collection, clock = _make_store()
+    doc = _create_quick_web_sample(store, "qw-defer", defer_persist=True)
+
+    # Zero Firestore writes immediately
+    assert collection._docs == {}
+    assert doc["sessionId"] == "qw-defer"
+    assert doc["status"] == "READY"
+    assert doc["mode"] == "quick_web"
+    assert doc["imageUrl"] is None
+    assert doc["createdAt"] == clock.current
+    assert doc["expiresAt"] == clock.current + timedelta(hours=2)
+
+    # Cache hit via both get_cached_session and get_session without Firestore access
+    cached = store.get_cached_session("qw-defer")
+    assert cached is not None
+    assert cached["status"] == "READY"
+    assert cached["mode"] == "quick_web"
+
+    fetched = store.get_session("qw-defer")
+    assert fetched["status"] == "READY"
+    assert fetched["mode"] == "quick_web"
+    assert collection._docs == {}
+
+    # Mutating returned copy must not pollute internal cache
+    cached["status"] = "MUTATED"
+    assert store.get_cached_session("qw-defer")["status"] == "READY"
+
+    # Flush persists doc to Firestore once; second flush is a no-op returning False
+    assert store.flush_deferred_session("qw-defer") is True
+    assert "qw-defer" in collection._docs
+    assert collection._docs["qw-defer"]["status"] == "READY"
+    assert collection._docs["qw-defer"]["mode"] == "quick_web"
+    assert store.flush_deferred_session("qw-defer") is False
+
+
+def test_claim_for_submit_before_flush_succeeds_and_blocks_late_flush():
+    store, collection, _ = _make_store()
+    _create_quick_web_sample(store, "qw-race", defer_persist=True)
+    assert collection._docs == {}
+
+    # Claim BEFORE background flush has run
+    claimed, prev = store.claim_for_submit("qw-race")
+    assert prev == "READY"
+    assert claimed["status"] == "SUBMITTING"
+    assert collection._docs["qw-race"]["status"] == "SUBMITTING"
+    assert store.get_cached_session("qw-race")["status"] == "SUBMITTING"
+
+    # Late flush must return False and NOT overwrite SUBMITTING
+    assert store.flush_deferred_session("qw-race") is False
+    assert collection._docs["qw-race"]["status"] == "SUBMITTING"
+    assert store.get_cached_session("qw-race")["status"] == "SUBMITTING"
+
+    # Second claim raises SessionConflictError
+    with pytest.raises(SessionConflictError):
+        store.claim_for_submit("qw-race")
+
+    # Mark submitted -> late flush still returns False and does NOT overwrite SUBMITTED
+    submitted = store.mark_submitted(
+        "qw-race",
+        submitted_result={"mode": "quick_web", "entries": []},
+    )
+    assert submitted["status"] == "SUBMITTED"
+    assert store.flush_deferred_session("qw-race") is False
+    assert collection._docs["qw-race"]["status"] == "SUBMITTED"
+    assert store.get_cached_session("qw-race")["status"] == "SUBMITTED"
+
+    with pytest.raises(SessionConflictError):
+        store.claim_for_submit("qw-race")
+
+
+def test_quick_web_cache_expiry_and_cleanup_eviction():
+    store, collection, clock = _make_store()
+    _create_quick_web_sample(store, "qw-exp-read", defer_persist=True)
+    _create_quick_web_sample(store, "qw-exp-cleanup", defer_persist=True)
+    _create_quick_web_sample(store, "qw-exp-flushed", defer_persist=False)
+
+    # Advance past 2-hour TTL
+    clock.advance(hours=2, seconds=1)
+
+    # get_cached_session raises SessionExpiredError and evicts cache entry
+    with pytest.raises(SessionExpiredError):
+        store.get_cached_session("qw-exp-read")
+    assert store.get_cached_session("qw-exp-read") is None
+
+    # get_session also raises SessionExpiredError for cached expired entry (even flushed)
+    with pytest.raises(SessionExpiredError):
+        store.get_session("qw-exp-flushed")
+    assert store.get_cached_session("qw-exp-flushed") is None
+
+    # cleanup_expired_and_stale evicts expired cache & pending entries as well as Firestore doc
+    deleted, recovered = store.cleanup_expired_and_stale()
+    assert deleted == 1  # qw-exp-flushed was in Firestore
+    assert recovered == 0
+    assert "qw-exp-flushed" not in collection._docs
+    assert store.get_cached_session("qw-exp-cleanup") is None
+    assert store.flush_deferred_session("qw-exp-cleanup") is False
+
+
+def test_concurrent_flush_and_claim_for_submit_never_races_or_overwrites():
+    import threading
+
+    store, collection, _ = _make_store()
+    _create_quick_web_sample(store, "qw-concurrent", defer_persist=True)
+
+    entered_set = threading.Event()
+    release_set = threading.Event()
+    original_document = collection.document
+
+    class SlowSetDocRef:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def set(self, data: dict) -> None:
+            entered_set.set()
+            assert release_set.wait(timeout=2.0)
+            self._inner.set(data)
+
+    collection.document = lambda doc_id: SlowSetDocRef(original_document(doc_id))
+
+    flush_result: list[bool] = []
+    claim_result: list[tuple[dict, str]] = []
+    errors: list[Exception] = []
+
+    def run_flush():
+        try:
+            flush_result.append(store.flush_deferred_session("qw-concurrent"))
+        except Exception as exc:
+            errors.append(exc)
+
+    def run_claim():
+        try:
+            claim_result.append(store.claim_for_submit("qw-concurrent"))
+        except Exception as exc:
+            errors.append(exc)
+
+    t_flush = threading.Thread(target=run_flush)
+    t_flush.start()
+    assert entered_set.wait(timeout=2.0)
+
+    # Start claim_for_submit while flush is mid-RPC to Firestore
+    t_claim = threading.Thread(target=run_claim)
+    t_claim.start()
+
+    # Release the in-flight flush write
+    release_set.set()
+    t_flush.join(timeout=2.0)
+    t_claim.join(timeout=2.0)
+
+    assert errors == []
+    assert flush_result == [True]
+    assert len(claim_result) == 1
+    assert claim_result[0][0]["status"] == "SUBMITTING"
+    assert claim_result[0][1] == "READY"
+    assert collection._docs["qw-concurrent"]["status"] == "SUBMITTING"
+    assert store.get_cached_session("qw-concurrent")["status"] == "SUBMITTING"
+
+
