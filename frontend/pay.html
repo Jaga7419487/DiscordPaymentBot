@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0f172a" />
+    <title>Quick Payment · Discord Payment Bot</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Centered full-screen states (404, 410, remote SUBMITTING, fatal error) -->
+      <section
+        id="status-screen"
+        class="status-screen"
+        role="status"
+        aria-live="polite"
+        hidden
+      >
+        <div class="status-card">
+          <div id="status-icon" class="status-icon" aria-hidden="true"></div>
+          <h1 id="status-title" class="status-title"></h1>
+          <p id="status-message" class="status-message"></p>
+          <button
+            id="status-retry-btn"
+            type="button"
+            class="secondary-btn"
+            hidden
+          >
+            Try again
+          </button>
+        </div>
+      </section>
+
+      <!-- Main responsive workspace: single-column until a receipt photo is attached -->
+      <div
+        id="workspace"
+        class="workspace pay-workspace"
+        data-has-photo="false"
+        data-preset="split"
+      >
+        <!-- Pinned Receipt Photo Pane (hidden via CSS while data-has-photo="false") -->
+        <section
+          id="receipt-pane"
+          class="receipt-pane"
+          aria-label="Receipt photo viewer"
+        >
+          <div id="receipt-stage" class="receipt-stage">
+            <div id="receipt-canvas" class="receipt-canvas">
+              <img
+                id="receipt-img"
+                class="receipt-img"
+                alt="Uploaded receipt photo"
+                draggable="false"
+              />
+            </div>
+            <div id="receipt-empty" class="receipt-empty" hidden>
+              Receipt image unavailable
+            </div>
+            <div id="receipt-photo-label" class="receipt-photo-label" hidden></div>
+            <div
+              id="zoom-controls"
+              class="zoom-controls"
+              role="group"
+              aria-label="Receipt zoom controls"
+            >
+              <button
+                id="zoom-out"
+                type="button"
+                class="zoom-btn"
+                aria-label="Zoom out"
+                title="Zoom out"
+              >
+                −
+              </button>
+              <span id="zoom-level" class="zoom-level" aria-live="polite">
+                100%
+              </span>
+              <button
+                id="zoom-in"
+                type="button"
+                class="zoom-btn"
+                aria-label="Zoom in"
+                title="Zoom in"
+              >
+                +
+              </button>
+              <button
+                id="zoom-reset"
+                type="button"
+                class="zoom-btn zoom-reset"
+                aria-label="Reset zoom"
+                title="Reset zoom"
+              >
+                Reset
+              </button>
+            </div>
+          </div>
+
+          <!-- 1-tap height presets bar (mobile only) -->
+          <div
+            class="preset-bar"
+            role="group"
+            aria-label="Receipt viewer height"
+          >
+            <span class="preset-label">Receipt</span>
+            <div class="preset-pills">
+              <button
+                type="button"
+                class="preset-btn"
+                data-preset-btn="hide"
+                aria-pressed="false"
+              >
+                Hide
+              </button>
+              <button
+                type="button"
+                class="preset-btn is-active"
+                data-preset-btn="split"
+                aria-pressed="true"
+              >
+                Split
+              </button>
+              <button
+                type="button"
+                class="preset-btn"
+                data-preset-btn="half"
+                aria-pressed="false"
+              >
+                Half
+              </button>
+              <button
+                type="button"
+                class="preset-btn"
+                data-preset-btn="full"
+                aria-pressed="false"
+              >
+                Full
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Scrollable Multi-Entry Editor + Sticky Footer Pane -->
+        <main id="editor-pane" class="editor-pane">
+          <div id="editor-scroll" class="editor-scroll">
+            <!-- SUBMITTED read-only confirmation state -->
+            <section
+              id="submitted-panel"
+              class="submitted-panel"
+              aria-label="Submitted payment summary"
+              hidden
+            >
+              <div class="card submitted-card">
+                <div class="submitted-header">
+                  <div class="submitted-badge" aria-hidden="true">✓</div>
+                  <div>
+                    <h1 id="submitted-title" class="submitted-title">
+                      Payments submitted
+                    </h1>
+                    <p class="submitted-subtitle">
+                      Balances updated and summary posted to Discord.
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  id="submitted-warning-banner"
+                  class="banner banner-warn"
+                  role="alert"
+                  hidden
+                >
+                  <div class="banner-body">
+                    <strong class="banner-title">Submitted with notice</strong>
+                    <p id="submitted-warning-text" class="banner-text"></p>
+                  </div>
+                </div>
+
+                <div id="submitted-meta" class="submitted-meta"></div>
+                <div
+                  id="submitted-entries"
+                  class="submitted-entries-list"
+                ></div>
+              </div>
+            </section>
+
+            <!-- READY interactive multi-entry payment editor -->
+            <section
+              id="editor-form"
+              class="editor-form"
+              aria-label="Quick payment editor"
+            >
+              <header class="pay-page-header">
+                <h1 class="pay-page-title">Quick Payment</h1>
+                <span
+                  id="pay-scope-badge"
+                  class="pay-scope-badge"
+                  hidden
+                ></span>
+              </header>
+
+              <!-- Submit error banner (400 / 409 / 410 / 502 / network) -->
+              <div
+                id="submit-error-banner"
+                class="banner banner-error"
+                role="alert"
+                hidden
+              >
+                <div class="banner-body">
+                  <strong class="banner-title">Submission failed</strong>
+                  <p id="submit-error-text" class="banner-text"></p>
+                </div>
+                <button
+                  id="dismiss-submit-error"
+                  type="button"
+                  class="banner-dismiss"
+                  aria-label="Dismiss error"
+                >
+                  ×
+                </button>
+              </div>
+
+              <!-- Group / Ledger Scope Card (shown only when scopes.length > 1) -->
+              <section
+                id="scope-card"
+                class="card scope-card"
+                aria-label="Group selection"
+                hidden
+              >
+                <label
+                  id="scope-field"
+                  class="field-group field-scope"
+                  for="scope-select"
+                >
+                  <span class="field-label">Group</span>
+                  <select
+                    id="scope-select"
+                    name="ledgerId"
+                    class="select-input"
+                  ></select>
+                </label>
+              </section>
+
+              <!-- Payment Entry Cards -->
+              <div id="entries-list" class="entries-list"></div>
+
+              <button
+                id="add-entry-btn"
+                type="button"
+                class="add-entry-btn"
+              >
+                + Add payment
+              </button>
+
+              <!-- Inline Validation Summary -->
+              <div
+                id="validation-banner"
+                class="validation-banner"
+                role="status"
+                aria-live="polite"
+                hidden
+              ></div>
+
+              <!-- Desktop Inline Live Breakdown (>= 900px) -->
+              <section
+                id="desktop-breakdown"
+                class="card desktop-breakdown"
+                aria-label="Live payment summary"
+              >
+                <div class="section-header">
+                  <h2 class="section-title">Live payment summary</h2>
+                  <span
+                    id="desktop-breakdown-meta"
+                    class="section-count"
+                  ></span>
+                </div>
+                <div
+                  id="desktop-breakdown-list"
+                  class="breakdown-list"
+                ></div>
+              </section>
+            </section>
+          </div>
+
+          <!-- Sticky Bottom Footer + Expandable Mobile Breakdown Drawer -->
+          <div id="footer-region" class="footer-region">
+            <div
+              id="breakdown-drawer"
+              class="breakdown-drawer"
+              aria-label="Payment breakdown"
+              hidden
+            >
+              <div class="drawer-header">
+                <span class="drawer-title">Payment breakdown</span>
+                <span id="drawer-currency-note" class="drawer-note"></span>
+              </div>
+              <div id="drawer-breakdown-list" class="breakdown-list"></div>
+            </div>
+
+            <footer class="sticky-footer">
+              <button
+                id="summary-toggle-btn"
+                type="button"
+                class="summary-toggle-btn"
+                aria-expanded="false"
+                aria-controls="breakdown-drawer"
+              >
+                <span class="summary-text-wrap">
+                  <span id="summary-primary" class="summary-primary">
+                    Add payment details
+                  </span>
+                  <span id="summary-secondary" class="summary-secondary"></span>
+                </span>
+                <span
+                  id="summary-chevron"
+                  class="summary-chevron"
+                  aria-hidden="true"
+                >
+                  ▴
+                </span>
+              </button>
+
+              <button
+                id="submit-btn"
+                type="button"
+                class="submit-btn"
+                disabled
+              >
+                <span
+                  id="submit-spinner"
+                  class="btn-spinner"
+                  hidden
+                  aria-hidden="true"
+                ></span>
+                <span id="submit-btn-label">Submit</span>
+              </button>
+            </footer>
+          </div>
+        </main>
+      </div>
+    </div>
+
+    <script id="initial-session" type="application/json"><!--INITIAL_SESSION_JSON--></script>
+    <script type="module" src="/static/pay.js"></script>
+  </body>
+</html>

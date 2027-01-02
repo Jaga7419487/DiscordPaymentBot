@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import subprocess
 
 from fastapi.testclient import TestClient
 import pytest
@@ -580,3 +581,62 @@ def test_submit_batch_endpoint_maps_status_codes_and_succeeds(tmp_path):
             },
         )
         assert resp_410.status_code == 410
+
+
+def test_real_pay_html_boots_without_loading_screen():
+    store, _, _ = _make_store()
+    bus = SessionEventBus()
+    doc = _seed_quick_web_session(store)
+    sid = doc["sessionId"]
+
+    backend.configure_app(
+        backend.app,
+        bot=None,
+        store=store,
+        event_bus=bus,
+        payment_ops=_make_payment_ops()[0],
+        frontend_dir=backend.DEFAULT_FRONTEND_DIR,
+    )
+
+    with TestClient(backend.app) as client:
+        resp = client.get(f"/pay/{sid}")
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "no-store"
+        assert '<script id="initial-session"' in resp.text
+        assert '<script type="module" src="/static/pay.js">' in resp.text
+        assert "Loading session" not in resp.text
+        assert re.search(
+            r'<section\b[^>]*id="status-screen"[^>]*\bhidden\b', resp.text
+        ), "Expected #status-screen to be hidden by default in pay.html"
+        assert 'data-has-photo="false"' in resp.text
+
+        _, boot = _extract_bootstrap_raw_and_parsed(resp.text)
+        assert boot["ok"] is True
+        assert boot["session"]["sessionId"] == sid
+        assert boot["session"]["status"] == "READY"
+
+        resp_404 = client.get("/pay/nonexistent-id")
+        assert resp_404.status_code == 404
+        _, boot_404 = _extract_bootstrap_raw_and_parsed(resp_404.text)
+        assert boot_404["ok"] is False
+        assert boot_404["status"] == 404
+
+        for asset in ("/static/pay.js", "/static/styles.css", "/static/math.js"):
+            asset_resp = client.get(asset)
+            assert asset_resp.status_code == 200, f"Expected 200 for {asset}"
+
+
+def test_pay_js_and_math_js_pass_node_syntax_check():
+    for filename in ("pay.js", "math.js"):
+        path = backend.DEFAULT_FRONTEND_DIR / filename
+        result = subprocess.run(
+            ["node", "--check", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"node --check failed for {filename}:\n"
+            f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        )
+
