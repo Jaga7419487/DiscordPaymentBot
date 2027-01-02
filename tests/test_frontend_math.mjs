@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  MAX_BATCH_ENTRIES,
   applyScopeChange,
+  applyScopeChangeToEntries,
+  computeBatchSummary,
+  computeClientPayback,
   computeClientSplit,
+  evaluateAmountExpression,
   parsePriceInput,
+  roundAmount,
 } from "../frontend/math.js";
 
 test("parsePriceInput handles sign toggle and typed minus", () => {
@@ -248,4 +254,288 @@ test("applyScopeChange updates ledgerId, unifiedCurrency, prunes non-member owne
   assert.deepEqual(clearedPayer.items[0].owners, ["larry"]);
   assert.deepEqual(clearedPayer.items[1].owners, []);
 });
+
+test("evaluateAmountExpression evaluates valid arithmetic and full-width parens", () => {
+  assert.equal(evaluateAmountExpression("120+35"), 155);
+  assert.equal(evaluateAmountExpression("300/2 - 10*3"), 120);
+  assert.equal(evaluateAmountExpression("（100+20）/2"), 60);
+  assert.equal(evaluateAmountExpression("  -12.5 + 2.5 "), -10);
+  assert.equal(evaluateAmountExpression(42.5), 42.5);
+  assert.equal(evaluateAmountExpression(".5 + .5"), 1);
+  assert.equal(evaluateAmountExpression("+10 * -2"), -20);
+  assert.equal(evaluateAmountExpression("--5"), 5);
+  assert.equal(evaluateAmountExpression("(".repeat(16) + "1" + ")".repeat(16)), 1);
+  assert.equal(evaluateAmountExpression("-0"), 0);
+  assert.equal(Object.is(evaluateAmountExpression("-0"), -0), false);
+});
+
+test("evaluateAmountExpression rejects invalid and adversarial inputs", () => {
+  const badInputs = [
+    "",
+    "   ",
+    "10/(5-5)",
+    "10 / 0.0000000000001",
+    "((1+2)",
+    "1+2)",
+    "()",
+    "1.2.3",
+    ".",
+    "1.",
+    "1 2",
+    "(1+2)(3+4)",
+    "abc",
+    "1e3",
+    "12e2",
+    "1e309",
+    "1**2",
+    "1+".repeat(35) + "1",
+    "1+".repeat(32) + "1",
+    "(".repeat(17) + "1" + ")".repeat(17),
+    "(".repeat(20) + "1" + ")".repeat(20),
+    "1" + "+1".repeat(60),
+    "1".repeat(101),
+    true,
+    false,
+    null,
+    undefined,
+    Infinity,
+    -Infinity,
+    NaN,
+  ];
+  for (const bad of badInputs) {
+    assert.equal(evaluateAmountExpression(bad), null, `Expected null for ${String(bad)}`);
+  }
+});
+
+test("parsePriceInput supports arithmetic expressions with sign toggle", () => {
+  assert.equal(parsePriceInput("100+20", 1), 120);
+  assert.equal(parsePriceInput("100+20", -1), -120);
+  assert.equal(parsePriceInput("-100+20", 1), -80);
+  assert.equal(parsePriceInput("-100+20", -1), -80);
+  assert.equal(parsePriceInput("-100+150", 1), 50);
+  assert.equal(parsePriceInput("20-50", 1), -30);
+  assert.equal(parsePriceInput("20-50", -1), -30);
+  assert.equal(parsePriceInput("（100+20）/2", -1), -60);
+  assert.equal(parsePriceInput("50-50", -1), 0);
+  assert.equal(Object.is(parsePriceInput("50-50", -1), -0), false);
+  assert.equal(parsePriceInput("10/(5-5)", 1), null);
+});
+
+test("computeClientPayback validates dedup, SC +10%, self-payback, and non-positive amounts", () => {
+  const valid = computeClientPayback({
+    payers: ["larry", "741", "larry"],
+    payee: "jaga",
+    amount: "100+50",
+    serviceCharge: true,
+    validUsers: ["jaga", "larry", "741"],
+    roundDp: 3,
+  });
+  assert.equal(valid.ok, true);
+  assert.deepEqual(valid.payers, ["larry", "741"]);
+  assert.equal(valid.payee, "jaga");
+  assert.equal(valid.amount, 165);
+  assert.deepEqual(valid.errors, []);
+
+  const selfPayback = computeClientPayback({
+    payers: ["larry", "jaga"],
+    payee: "jaga",
+    amount: 50,
+    serviceCharge: false,
+    validUsers: ["jaga", "larry"],
+  });
+  assert.equal(selfPayback.ok, false);
+  assert.ok(selfPayback.errors.length > 0);
+
+  const negative = computeClientPayback({
+    payers: ["larry"],
+    payee: "jaga",
+    amount: "-10",
+    serviceCharge: false,
+    validUsers: ["jaga", "larry"],
+  });
+  assert.equal(negative.ok, false);
+
+  const zeroExpr = computeClientPayback({
+    payers: ["larry"],
+    payee: "jaga",
+    amount: "50-50",
+    serviceCharge: false,
+    validUsers: ["jaga", "larry"],
+  });
+  assert.equal(zeroExpr.ok, false);
+
+  const unknownUser = computeClientPayback({
+    payers: ["ghost"],
+    payee: "jaga",
+    amount: 50,
+    serviceCharge: false,
+    validUsers: ["jaga", "larry"],
+  });
+  assert.equal(unknownUser.ok, false);
+});
+
+test("applyScopeChangeToEntries prunes non-members across mixed entries and preserves explicit foreign currency", () => {
+  const originalEntries = [
+    {
+      id: "e1",
+      type: "owe",
+      payer: "741",
+      currency: "HKD",
+      serviceCharge: false,
+      items: [
+        { uid: "i1", name: "Ramen", price: 100, owners: ["jaga", "larry", "741"] },
+        { uid: "i2", name: "Tea", price: 20, owners: ["741"] },
+      ],
+    },
+    {
+      id: "e2",
+      type: "owe",
+      payer: "larry",
+      currency: "JPY",
+      serviceCharge: true,
+      items: [{ uid: "i3", name: "Sushi", price: 1000, owners: ["jaga", "larry"] }],
+    },
+    {
+      id: "e3",
+      type: "payback",
+      payers: ["larry", "741"],
+      payee: "741",
+      amount: "50+25",
+      currency: "HKD",
+      serviceCharge: false,
+    },
+    {
+      id: "e4",
+      type: "payback",
+      payers: ["larry"],
+      payee: "jaga",
+      amount: "2000",
+      currency: "JPY",
+      serviceCharge: false,
+    },
+  ];
+
+  const switched = applyScopeChangeToEntries({
+    scope: {
+      ledgerId: "grp-us",
+      name: "us-trip",
+      baseCurrency: "USD",
+      users: ["jaga", "larry"],
+      defaultPayer: "jaga",
+    },
+    prevBaseCurrency: "HKD",
+    entries: originalEntries,
+  });
+
+  assert.equal(switched.ledgerId, "grp-us");
+  assert.deepEqual(switched.users, ["jaga", "larry"]);
+  assert.equal(switched.unifiedCurrency, "USD");
+
+  // Owe entry #1: payer "741" pruned -> falls back to defaultPayer "jaga"; currency HKD -> USD
+  assert.equal(switched.entries[0].payer, "jaga");
+  assert.equal(switched.entries[0].currency, "USD");
+  assert.deepEqual(switched.entries[0].items[0].owners, ["jaga", "larry"]);
+  assert.deepEqual(switched.entries[0].items[1].owners, []);
+
+  // Owe entry #2: payer "larry" kept; explicit foreign currency JPY preserved
+  assert.equal(switched.entries[1].payer, "larry");
+  assert.equal(switched.entries[1].currency, "JPY");
+
+  // Payback entry #3: non-member "741" pruned from payers & payee; currency HKD -> USD
+  assert.deepEqual(switched.entries[2].payers, ["larry"]);
+  assert.equal(switched.entries[2].payee, "");
+  assert.equal(switched.entries[2].currency, "USD");
+
+  // Payback entry #4: explicit foreign currency JPY preserved
+  assert.deepEqual(switched.entries[3].payers, ["larry"]);
+  assert.equal(switched.entries[3].payee, "jaga");
+  assert.equal(switched.entries[3].currency, "JPY");
+
+  // Original entries not mutated
+  assert.deepEqual(originalEntries[0].items[0].owners, ["jaga", "larry", "741"]);
+  assert.deepEqual(originalEntries[2].payers, ["larry", "741"]);
+  assert.equal(originalEntries[2].payee, "741");
+});
+
+test("computeBatchSummary combines owe and payback transfers and fails on invalid entries or > max entries", () => {
+  assert.equal(MAX_BATCH_ENTRIES, 15);
+  assert.equal(roundAmount(1.005, 2), 1.01);
+
+  const valid = computeBatchSummary({
+    validUsers: ["jaga", "larry", "741"],
+    roundDp: 3,
+    entries: [
+      {
+        type: "owe",
+        payer: "jaga",
+        currency: "JPY",
+        serviceCharge: true,
+        items: [
+          { name: "Ramen", price: "100+20", owners: ["jaga", "larry"] },
+          { name: "Coupon", price: -20, owners: ["larry"] },
+        ],
+      },
+      {
+        type: "payback",
+        payers: ["larry", "741"],
+        payee: "jaga",
+        amount: "25*2",
+        currency: "HKD",
+        serviceCharge: false,
+      },
+    ],
+  });
+
+  assert.equal(valid.ok, true);
+  assert.equal(valid.entryResults.length, 2);
+  assert.deepEqual(valid.errors, []);
+  assert.deepEqual(valid.transfers, [
+    { entryIndex: 0, type: "owe", from: "larry", to: "jaga", amount: 44, currency: "JPY" },
+    { entryIndex: 1, type: "payback", from: "larry", to: "jaga", amount: 50, currency: "HKD" },
+    { entryIndex: 1, type: "payback", from: "741", to: "jaga", amount: 50, currency: "HKD" },
+  ]);
+
+  const partialError = computeBatchSummary({
+    validUsers: ["jaga", "larry"],
+    entries: [
+      {
+        type: "owe",
+        payer: "jaga",
+        currency: "HKD",
+        serviceCharge: false,
+        items: [{ name: "Lunch", price: 100, owners: ["larry"] }],
+      },
+      {
+        type: "payback",
+        payers: ["jaga"],
+        payee: "jaga",
+        amount: 50,
+        currency: "HKD",
+        serviceCharge: false,
+      },
+    ],
+  });
+  assert.equal(partialError.ok, false);
+  assert.equal(partialError.entryResults[0].ok, true);
+  assert.equal(partialError.entryResults[1].ok, false);
+  assert.ok(partialError.errors.length > 0);
+
+  const empty = computeBatchSummary({ entries: [], validUsers: ["jaga", "larry"] });
+  assert.equal(empty.ok, false);
+
+  const tooMany = computeBatchSummary({
+    validUsers: ["jaga", "larry"],
+    entries: Array.from({ length: MAX_BATCH_ENTRIES + 1 }, () => ({
+      type: "payback",
+      payers: ["larry"],
+      payee: "jaga",
+      amount: 10,
+      currency: "HKD",
+      serviceCharge: false,
+    })),
+  });
+  assert.equal(tooMany.ok, false);
+  assert.ok(tooMany.errors.some((e) => e.includes("15")));
+});
+
 
