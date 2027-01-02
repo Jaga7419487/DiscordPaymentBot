@@ -2352,7 +2352,16 @@ def test_on_message_bare_mention_returns_instant_pay_link(monkeypatch):
 
         # Release background Firestore flush gate and let tasks drain cleanly
         write_gate.set()
-        await asyncio.sleep(0.05)
+        import session_service
+
+        loop = asyncio.get_running_loop()
+        pending = [
+            t
+            for t in list(session_service._background_tasks)
+            if t.get_loop() is loop and not t.done()
+        ]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=2.0)
         assert main_sid in backing.docs
         assert japan_sid in backing.docs
 

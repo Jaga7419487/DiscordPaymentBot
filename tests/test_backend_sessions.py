@@ -180,6 +180,17 @@ class FakeUndoView:
         return not self.undo
 
 
+async def _drain_background_tasks(timeout: float = 2.0) -> None:
+    loop = asyncio.get_running_loop()
+    tasks = [
+        task
+        for task in list(session_service._background_tasks)
+        if task.get_loop() is loop and not task.done()
+    ]
+    if tasks:
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
+
+
 def _make_payment_ops(*, rate: float = 0.052, users: list[str] | None = None):
     calls = {
         "exchange": [],
@@ -314,14 +325,21 @@ def test_sse_events_transitions_from_processing_to_ready_on_publish():
         store, _, _ = _make_store()
         bus = SessionEventBus()
         _seed_session(store, "sess-stream", status="PROCESSING")
+
+        loop = asyncio.get_running_loop()
+        initial_fetched = asyncio.Event()
+        original_get_session = store.get_session
+
+        def tracked_get_session(session_id: str) -> dict:
+            doc = original_get_session(session_id)
+            loop.call_soon_threadsafe(initial_fetched.set)
+            return doc
+
+        store.get_session = tracked_get_session
         backend.configure_app(backend.app, bot=None, store=store, event_bus=bus, payment_ops=_make_payment_ops()[0])
 
         async def _publish_after_subscribe():
-            for _ in range(100):
-                if "sess-stream" in bus._subscribers:
-                    break
-                await asyncio.sleep(0.01)
-            await asyncio.sleep(0.02)
+            await asyncio.wait_for(initial_fetched.wait(), timeout=2.0)
             ready_doc = store.mark_ready(
                 "sess-stream",
                 payload={
@@ -764,7 +782,7 @@ def test_undo_view_callback_reverses_transactions_and_logs(items, expected_reply
 
         undo_view.trigger_undo(user_name="jaga")
         # Let background undo task complete
-        await asyncio.sleep(0.05)
+        await _drain_background_tasks()
 
         # Reversals happened in reverse order with payer/debtor swapped
         reversals = [(c[0], c[1], c[2]) for c in calls["payment_handling"][applied_count:]]
@@ -891,6 +909,8 @@ def test_get_session_html_shell_200_and_404_when_missing(tmp_path):
 def test_session_cleanup_loop_continues_after_error():
     async def _run():
         attempts = 0
+        loop = asyncio.get_running_loop()
+        second_attempt = asyncio.Event()
 
         class FlakyStore:
             def cleanup_expired_and_stale(self):
@@ -898,10 +918,11 @@ def test_session_cleanup_loop_continues_after_error():
                 attempts += 1
                 if attempts == 1:
                     raise RuntimeError("transient firestore error")
+                loop.call_soon_threadsafe(second_attempt.set)
                 return (1, 0)
 
         task = asyncio.create_task(session_cleanup_loop(FlakyStore(), interval_seconds=0.01))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(second_attempt.wait(), timeout=2.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -954,7 +975,7 @@ def test_submit_log_channel_failure_still_posts_confirmation_and_undo_works(fail
 
         # Undo callback still reverses balances, updates logs, and replies despite log channel failure
         undo_view.trigger_undo(user_name="jaga")
-        await asyncio.sleep(0.05)
+        await _drain_background_tasks()
 
         assert [(c[0], c[1], c[2]) for c in calls["payment_handling"]] == [
             ("larry", "jaga", 50.0),
@@ -978,6 +999,7 @@ def test_sse_events_survives_transient_poll_error_and_receives_publish(monkeypat
         _seed_session(store, "sess-poll-err", status="PROCESSING")
 
         original_get_session = store.get_session
+        loop = asyncio.get_running_loop()
         poll_error_hit = asyncio.Event()
         get_calls = 0
 
@@ -985,7 +1007,7 @@ def test_sse_events_survives_transient_poll_error_and_receives_publish(monkeypat
             nonlocal get_calls
             get_calls += 1
             if get_calls == 2:
-                poll_error_hit.set()
+                loop.call_soon_threadsafe(poll_error_hit.set)
                 raise RuntimeError("transient firestore 503")
             return original_get_session(session_id)
 
@@ -1000,7 +1022,6 @@ def test_sse_events_survives_transient_poll_error_and_receives_publish(monkeypat
 
         async def _publish_after_poll_error():
             await asyncio.wait_for(poll_error_hit.wait(), timeout=2.0)
-            await asyncio.sleep(0.02)
             ready_doc = store.mark_ready(
                 "sess-poll-err",
                 payload={
@@ -1326,7 +1347,7 @@ def test_submit_session_with_real_payment_pipeline_and_ledger():
         assert len(FakeUndoView.instances) == 1
         undo_view = FakeUndoView.instances[0]
         undo_view.trigger_undo(user_name="jaga")
-        await asyncio.sleep(0.05)
+        await _drain_background_tasks()
 
         assert ledger.records == {"jaga": 0.0, "larry": 0.0, "741": 0.0}
         assert log_updates == [
@@ -2131,7 +2152,7 @@ def test_submit_runtime_manager_wires_undo_validator_guard(monkeypatch):
             rm.get_guild(guild_id).groups.pop(group_id, None)
 
             undo_view.trigger_undo(user_name="jaga")
-            await asyncio.sleep(0.05)
+            await _drain_background_tasks()
 
             assert len(undo_view.message.replies) == 1
             assert "cannot undo" in undo_view.message.replies[0]["content"].lower()

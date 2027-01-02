@@ -30,6 +30,7 @@ from test_backend_sessions import (
     FakeDiscordChannel,
     FakeDiscordMessage,
     FakeUndoView,
+    _drain_background_tasks,
     _make_payment_ops,
 )
 from test_session_store import (
@@ -141,11 +142,8 @@ def test_create_quick_web_session_sync_and_background_flush():
         assert collection._docs == {}
         assert store.get_cached_session(sid)["mode"] == "quick_web"
 
-        # Yield to let background flush task finish
-        for _ in range(50):
-            if sid in collection._docs:
-                break
-            await asyncio.sleep(0.01)
+        # Let background flush task finish
+        await _drain_background_tasks()
         assert sid in collection._docs
         assert collection._docs[sid]["status"] == "READY"
 
@@ -720,7 +718,8 @@ def test_submit_batch_session_real_ledger_balances_and_dedupes_filenames():
         assert ledger.records == {"alice": 160.0, "bob": -110.0, "charlie": -50.0}
         assert sent_files_names == ["image.jpg", "image_2.jpg"]
         # Let background audit log task finish
-        await asyncio.sleep(0.05)
+        FakeUndoView.instances[-1].finish_without_undo()
+        await _drain_background_tasks()
         assert len(log_ch.sent) == 4
 
     asyncio.run(_run())
@@ -736,10 +735,20 @@ def test_session_cleanup_loop_prunes_upload_buffer():
         buf.put("old-sess", "u1", "a.jpg", "image/jpeg", b"old")
         now[0] += 8000.0  # past SESSION_TTL_SECONDS (7200)
 
+        pruned_event = asyncio.Event()
+        orig_prune_expired = buf.prune_expired
+
+        def tracked_prune_expired(ttl_seconds: float) -> int:
+            count = orig_prune_expired(ttl_seconds)
+            pruned_event.set()
+            return count
+
+        buf.prune_expired = tracked_prune_expired
+
         task = asyncio.create_task(
             session_cleanup_loop(store, interval_seconds=3600, upload_buffer=buf)
         )
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(pruned_event.wait(), timeout=2.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -755,6 +764,7 @@ def test_submit_batch_direct_pm_entries_real_ledger():
     from payment.pipeline import PaymentPipeline
 
     async def _run():
+        FakeUndoView.instances.clear()
         store, _, _ = _make_store()
         bus = SessionEventBus()
         buf = UploadBuffer()
@@ -847,7 +857,8 @@ def test_submit_batch_direct_pm_entries_real_ledger():
         assert entries_summary[1]["payers"] == ["1", "3"]
         assert entries_summary[1]["amount"] == 50.0
         assert entries_summary[2]["amount"] == 20.0
-        await asyncio.sleep(0.05)
+        FakeUndoView.instances[-1].finish_without_undo()
+        await _drain_background_tasks()
         assert len(log_ch.sent) == 3
         assert "1 owe 2 $1.0 (gg)" in log_ch.sent[0]["content"]
         assert "1,3 owe 2 $50.0 (dinner)" in log_ch.sent[1]["content"]
