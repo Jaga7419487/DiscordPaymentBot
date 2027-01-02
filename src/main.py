@@ -22,7 +22,7 @@ from encryption import decrypt_command, encrypt_command
 from firebase_manager import get_firebase_manager
 from payment.group_ui import handle_group_command, handle_groups_command
 from payment.guild_runtime import GuildRuntimeManager, GuildState
-from payment.parsing import find_first_audio_attachment
+from payment.parsing import find_first_audio_attachment, find_first_image_attachment
 from payment.payment_logic import (
     create_user,
     delete_user,
@@ -35,6 +35,8 @@ from payment.payment_logic import (
     refetch_payment_record,
     show_logs,
     show_payment_record,
+    start_quick_web_flow,
+    start_receipt_image_flow,
     unlink_user,
 )
 from payment.setup_ui import handle_setup_command
@@ -55,10 +57,6 @@ _ADMIN_REQUIRED_MSG = (
 _PAUSED_MSG = (
     "Bot is currently paused in this server! "
     "A server admin can run !switch to start it."
-)
-_MENTION_USAGE_HINT = (
-    "Tell me a payment to record, attach an audio clip, or reply to a message with a "
-    "mention (e.g. `@bot alice owes me 50 for lunch`), or run `!pm`."
 )
 _DISCORD_MENTION_RE = re.compile(r"<@!?(\d+)>")
 
@@ -534,7 +532,33 @@ def create_bot(
                     )
 
         if not cleaned_text and not referenced_text and audio_att is None:
-            await message.reply(_MENTION_USAGE_HINT)
+            try:
+                default_ledger, err, _ = guild_state.resolve_target_ledger(
+                    message.channel.id, message.author.id
+                )
+                if err is not None or default_ledger is None:
+                    await message.reply(B(err or "Target ledger could not be resolved."))
+                    return
+                msg_image = find_first_image_attachment(
+                    getattr(message, "attachments", None)
+                )
+                if msg_image is not None:
+                    await start_receipt_image_flow(
+                        ctx,
+                        msg_image,
+                        "",
+                        guild_state=guild_state,
+                        default_ledger=default_ledger,
+                    )
+                else:
+                    await start_quick_web_flow(
+                        ctx,
+                        guild_state=guild_state,
+                        default_ledger=default_ledger,
+                    )
+            except Exception as e:
+                logger.exception("Error in on_message mention quick-web/receipt trigger")
+                await notify_error(ctx, e)
             return
 
         try:

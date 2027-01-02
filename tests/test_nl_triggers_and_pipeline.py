@@ -362,6 +362,62 @@ def _make_audio_attachment(
     )
 
 
+def _make_image_attachment(
+    *,
+    filename: str = "receipt.jpg",
+    content_type: str = "image/jpeg",
+    url: str = "https://cdn.discordapp.com/attachments/1/2/receipt.jpg",
+    size: int = 2048,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        filename=filename,
+        content_type=content_type,
+        url=url,
+        size=size,
+    )
+
+
+def _make_in_memory_session_store(*, block_writes_event: Any = None):
+    import copy
+
+    from session_store import SessionStore
+
+    docs: dict[str, dict[str, Any]] = {}
+    write_calls: list[str] = []
+
+    class _FakeDocSnap:
+        def __init__(self, doc_id: str, data: dict[str, Any] | None) -> None:
+            self.id = doc_id
+            self._data = copy.deepcopy(data) if data is not None else None
+
+        @property
+        def exists(self) -> bool:
+            return self._data is not None
+
+        def to_dict(self) -> dict[str, Any] | None:
+            return copy.deepcopy(self._data) if self._data is not None else None
+
+    class _FakeDocRef:
+        def __init__(self, doc_id: str) -> None:
+            self.id = doc_id
+
+        def set(self, data: dict[str, Any]) -> None:
+            if block_writes_event is not None:
+                block_writes_event.wait(timeout=2.0)
+            write_calls.append(self.id)
+            docs[self.id] = copy.deepcopy(data)
+
+        def get(self, transaction: Any = None) -> _FakeDocSnap:
+            return _FakeDocSnap(self.id, docs.get(self.id))
+
+    class _FakeCollection:
+        def document(self, doc_id: str) -> _FakeDocRef:
+            return _FakeDocRef(doc_id)
+
+    store = SessionStore(_FakeCollection())
+    return store, SimpleNamespace(docs=docs, write_calls=write_calls)
+
+
 def _make_parse_result(
     payments: list[ParsedPaymentEntry],
     *,
@@ -862,6 +918,10 @@ def test_on_message_bot_mention_text_and_linked_user_mention_substitution(monkey
 
     monkeypatch.setattr(main_mod, "natural_language_payment", wrapped_nl_payment)
 
+    session_store, _ = _make_in_memory_session_store()
+    monkeypatch.setattr(payment_logic, "APP_PUBLIC_URL", "https://pay.example.com")
+    monkeypatch.setattr(payment_logic, "get_default_store", lambda: session_store)
+
     async def _run():
         # 1) @bot <@BOB_ID> owes me 50 -> substitutes linked mention, runs pipeline
         msg = FakeDiscordMessage(
@@ -882,7 +942,7 @@ def test_on_message_bot_mention_text_and_linked_user_mention_substitution(monkey
         assert pay_logs[-1]["command"] == f"<@{BOT_USER_ID}> <@{BOB_ID}> owes me 50 for lunch"
         assert pay_logs[-1]["source_message_id"] == 882001
 
-        # 2) Bare @bot (no text, no reply, no audio) -> usage hint, 0 new LLM calls
+        # 2) Bare @bot (no text, no reply, no audio, no image) -> instant /pay link, 0 new LLM calls
         bare_msg = FakeDiscordMessage(
             content=f"<@!{BOT_USER_ID}>   ",
             author=FakeAuthor(ALICE_ID, "alice_dc"),
@@ -893,7 +953,10 @@ def test_on_message_bot_mention_text_and_linked_user_mention_substitution(monkey
         await _dispatch_on_message(bot, bare_msg)
         assert len(parser_calls) == 1
         assert len(bare_msg.replies) == 1
-        assert "!pm" in str(bare_msg.replies[0]["content"])
+        bare_reply = str(bare_msg.replies[0]["content"])
+        assert "https://pay.example.com/pay/" in bare_reply
+        assert "💳 Payment form ready!" in bare_reply
+        assert "2 hours" in bare_reply
 
         # 3) @bot outside payment channel -> redirect message, 0 new LLM calls
         wrong_ch_msg = FakeDiscordMessage(
@@ -1740,7 +1803,12 @@ def test_on_message_edge_cases_same_user_reply_deleted_ref_bot_dm_and_notify_err
         assert captured[0]["text"] == "in japan group"
         assert captured[0]["audio_speaker"] is None
 
-        # 4) Deleted referenced message (NotFound) + bare @bot -> usage hint without crash
+        # 4) Deleted referenced message (NotFound) + bare @bot -> quick-web /pay link without crash
+        from payment import payment_logic
+
+        session_store, _ = _make_in_memory_session_store()
+        monkeypatch.setattr(payment_logic, "APP_PUBLIC_URL", "https://pay.example.com")
+        monkeypatch.setattr(payment_logic, "get_default_store", lambda: session_store)
         bare_deleted_ref = FakeDiscordMessage(
             content=f"<@{BOT_USER_ID}>",
             author=FakeAuthor(ALICE_ID, "alice_dc"),
@@ -1752,7 +1820,7 @@ def test_on_message_edge_cases_same_user_reply_deleted_ref_bot_dm_and_notify_err
         await _dispatch_on_message(bot, bare_deleted_ref)
         assert len(captured) == 1
         assert len(bare_deleted_ref.replies) == 1
-        assert "!pm" in str(bare_deleted_ref.replies[0]["content"])
+        assert "https://pay.example.com/pay/" in str(bare_deleted_ref.replies[0]["content"])
 
         # 5) Unexpected error inside natural_language_payment calls notify_error cleanly
         monkeypatch.setattr(main_mod, "BOT_OWNER_ID", 777666)
@@ -2183,3 +2251,305 @@ def test_edit_preserves_command_text_override_for_voice_and_pm_audio():
         "@bot (audio) bob欠我50蚊咖啡",
         "@bot (audio) bob欠我50蚊咖啡",
     ]
+
+
+def test_on_message_bare_mention_returns_instant_pay_link(monkeypatch):
+    import re
+    import threading
+
+    import constants
+    import main as main_mod
+    from payment import payment_logic
+
+    repo = _make_repo()
+    manager = GuildRuntimeManager(repo)
+    main_pay_ch = FakeChannel(MAIN_PAY_CH, "payments")
+    japan_pay_ch = FakeChannel(JAPAN_PAY_CH, "japan-pay")
+    guild = SimpleNamespace(id=GUILD_ID)
+
+    bot = main_mod.create_bot(runtime_manager=manager, firebase_mgr=repo)
+    bot._connection.user = SimpleNamespace(id=BOT_USER_ID, name="paymentbot", bot=True)
+
+    nl_calls: list[dict[str, Any]] = []
+
+    async def forbidden_nl_payment(*args, **kwargs):
+        nl_calls.append({"args": args, "kwargs": kwargs})
+        raise AssertionError("natural_language_payment must not be called for bare @bot")
+
+    monkeypatch.setattr(main_mod, "natural_language_payment", forbidden_nl_payment)
+
+    # Gate Firestore writes behind an event to prove ctx.reply completes with zero Firestore wait.
+    write_gate = threading.Event()
+    session_store, backing = _make_in_memory_session_store(block_writes_event=write_gate)
+    monkeypatch.setattr(payment_logic, "APP_PUBLIC_URL", "https://pay.example.com/")
+    monkeypatch.setattr(payment_logic, "get_default_store", lambda: session_store)
+
+    url_re = re.compile(r"https://pay\.example\.com/pay/([0-9a-f-]+)")
+
+    async def _run():
+        # 1) Bare @bot in main payment channel -> instant /pay/{sid} reply, READY quick_web session in cache
+        main_msg = FakeDiscordMessage(
+            content=f"<@{BOT_USER_ID}>",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=main_pay_ch,
+            guild=guild,
+            msg_id=891001,
+        )
+        await _dispatch_on_message(bot, main_msg)
+
+        assert nl_calls == []
+        assert len(main_msg.replies) == 1
+        main_reply = str(main_msg.replies[0]["content"])
+        match = url_re.search(main_reply)
+        assert match is not None, f"Expected /pay/<sid> URL in reply: {main_reply}"
+        main_sid = match.group(1)
+        assert main_reply == (
+            f"💳 Payment form ready! Open this link to enter:\n"
+            f"https://pay.example.com/pay/{main_sid}\n"
+            f"-# This link expires in 2 hours."
+        )
+        # Replied before Firestore write was unblocked
+        assert main_sid not in backing.docs
+
+        cached_main = session_store.get_cached_session(main_sid)
+        assert cached_main is not None
+        assert cached_main["status"] == "READY"
+        assert cached_main["mode"] == "quick_web"
+        assert cached_main["defaultLedgerId"] == "main"
+        assert cached_main["defaultPayer"] == "alice"
+        assert cached_main["guildId"] == str(GUILD_ID)
+        assert cached_main["imageUrl"] is None
+        assert sorted(cached_main["users"]) == ["alice", "bob", "tom"]
+
+        # 2) Bare @bot in linked group channel ("japan") -> defaultLedgerId == "grp-japan", group note in reply
+        japan_msg = FakeDiscordMessage(
+            content=f"  <@!{BOT_USER_ID}>  ",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=japan_pay_ch,
+            guild=guild,
+            msg_id=891002,
+        )
+        await _dispatch_on_message(bot, japan_msg)
+
+        assert nl_calls == []
+        assert len(japan_msg.replies) == 1
+        japan_reply = str(japan_msg.replies[0]["content"])
+        jmatch = url_re.search(japan_reply)
+        assert jmatch is not None, f"Expected /pay/<sid> URL in reply: {japan_reply}"
+        japan_sid = jmatch.group(1)
+        assert japan_reply == (
+            f"💳 Payment form ready (Group: **japan** · JPY)! Open this link to enter:\n"
+            f"https://pay.example.com/pay/{japan_sid}\n"
+            f"-# This link expires in 2 hours."
+        )
+        cached_japan = session_store.get_cached_session(japan_sid)
+        assert cached_japan is not None
+        assert cached_japan["status"] == "READY"
+        assert cached_japan["mode"] == "quick_web"
+        assert cached_japan["defaultLedgerId"] == "grp-japan"
+        assert cached_japan["defaultPayer"] == "alice"
+        assert sorted(cached_japan["users"]) == ["alice", "bob"]
+
+        # Release background Firestore flush gate and let tasks drain cleanly
+        write_gate.set()
+        await asyncio.sleep(0.05)
+        assert main_sid in backing.docs
+        assert japan_sid in backing.docs
+
+        # 3) Bare @bot when APP_PUBLIC_URL is empty -> config error, creates no session
+        cache_before_empty_url = len(session_store._cache)
+        monkeypatch.setattr(payment_logic, "APP_PUBLIC_URL", "")
+        no_url_msg = FakeDiscordMessage(
+            content=f"<@{BOT_USER_ID}>",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=main_pay_ch,
+            guild=guild,
+            msg_id=891003,
+        )
+        await _dispatch_on_message(bot, no_url_msg)
+        assert len(no_url_msg.replies) == 1
+        assert "APP_PUBLIC_URL is not set." in str(no_url_msg.replies[0]["content"])
+        assert len(session_store._cache) == cache_before_empty_url
+
+        # 4) Bare @bot when ledger has no registered users -> no-users notice, creates no session
+        monkeypatch.setattr(payment_logic, "APP_PUBLIC_URL", "https://pay.example.com")
+        empty_repo = InMemoryGuildRepo(
+            {
+                str(GUILD_ID): {
+                    "config": {"active": True, "setupComplete": True},
+                    "users": {},
+                    "ledgers": {
+                        "main": {
+                            "name": "server",
+                            "isMain": True,
+                            "baseCurrency": "HKD",
+                            "paymentChannelId": MAIN_PAY_CH,
+                            "logChannelId": MAIN_LOG_CH,
+                            "balances": {},
+                        }
+                    },
+                }
+            }
+        )
+        empty_mgr = GuildRuntimeManager(empty_repo)
+        empty_bot = main_mod.create_bot(runtime_manager=empty_mgr, firebase_mgr=empty_repo)
+        empty_bot._connection.user = SimpleNamespace(id=BOT_USER_ID, name="paymentbot", bot=True)
+        cache_before_empty_users = len(session_store._cache)
+        empty_users_msg = FakeDiscordMessage(
+            content=f"<@{BOT_USER_ID}>",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=main_pay_ch,
+            guild=guild,
+            msg_id=891004,
+        )
+        await _dispatch_on_message(empty_bot, empty_users_msg)
+        assert len(empty_users_msg.replies) == 1
+        assert "No registered users" in str(empty_users_msg.replies[0]["content"])
+        assert len(session_store._cache) == cache_before_empty_users
+
+        # 5) Unexpected error in start_quick_web_flow is caught and forwarded to notify_error
+        async def boom_quick_web(*args, **kwargs):
+            raise RuntimeError("quick web boom")
+
+        monkeypatch.setattr(main_mod, "start_quick_web_flow", boom_quick_web)
+        boom_bot = main_mod.create_bot(runtime_manager=manager, firebase_mgr=repo)
+        boom_bot._connection.user = SimpleNamespace(id=BOT_USER_ID, name="paymentbot", bot=True)
+        monkeypatch.setattr(main_mod, "BOT_OWNER_ID", None)
+
+        async def fake_app_info():
+            return SimpleNamespace(owner=None)
+
+        boom_bot.application_info = fake_app_info
+        boom_ch = FakeChannel(MAIN_PAY_CH, "payments")
+        boom_msg = FakeDiscordMessage(
+            content=f"<@{BOT_USER_ID}>",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=boom_ch,
+            guild=guild,
+            msg_id=891005,
+        )
+        await _dispatch_on_message(boom_bot, boom_msg)
+        assert len(boom_ch.sent) == 1
+        assert "unexpected error" in str(boom_ch.sent[0]["content"]).lower()
+
+    asyncio.run(_run())
+
+    # Verify !info Payment section documents bare @bot and @bot + image while staying < 4096 chars
+    payment_help = dict(constants.BOT_INFO_SECTIONS)["Payment"]
+    assert "`@bot`" in payment_help
+    assert "image" in payment_help.lower()
+    assert len(constants.build_help_embed_text()) < 4096
+
+
+def test_on_message_mention_with_image_routes_to_receipt_flow(monkeypatch):
+    import re
+
+    import main as main_mod
+    from payment import payment_logic
+
+    repo = _make_repo()
+    manager = GuildRuntimeManager(repo)
+    main_pay_ch = FakeChannel(MAIN_PAY_CH, "payments")
+    japan_pay_ch = FakeChannel(JAPAN_PAY_CH, "japan-pay")
+    guild = SimpleNamespace(id=GUILD_ID)
+
+    bot = main_mod.create_bot(runtime_manager=manager, firebase_mgr=repo)
+    bot._connection.user = SimpleNamespace(id=BOT_USER_ID, name="paymentbot", bot=True)
+
+    nl_calls: list[dict[str, Any]] = []
+
+    async def spy_nl_payment(*args, **kwargs):
+        nl_calls.append({"args": args, "kwargs": kwargs})
+
+    monkeypatch.setattr(main_mod, "natural_language_payment", spy_nl_payment)
+
+    session_store, _ = _make_in_memory_session_store()
+    process_calls: list[dict[str, Any]] = []
+
+    async def fake_process_receipt_session(*args, **kwargs):
+        process_calls.append({"args": args, "kwargs": kwargs})
+
+    monkeypatch.setattr(payment_logic, "APP_PUBLIC_URL", "https://pay.example.com")
+    monkeypatch.setattr(payment_logic, "get_default_store", lambda: session_store)
+    monkeypatch.setattr(
+        payment_logic, "process_receipt_session", fake_process_receipt_session
+    )
+
+    session_url_re = re.compile(r"https://pay\.example\.com/session/([0-9a-f-]+)")
+
+    async def _run():
+        # 1) @bot + direct image attachment (no text/audio/reply) -> routes to start_receipt_image_flow (/session/{sid}), 0 NL LLM calls
+        img_att = _make_image_attachment(
+            filename="dinner.jpg",
+            content_type="image/jpeg",
+            url="https://cdn.discordapp.com/attachments/1/2/dinner.jpg",
+        )
+        img_msg = FakeDiscordMessage(
+            content=f"<@{BOT_USER_ID}>",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=main_pay_ch,
+            guild=guild,
+            msg_id=892001,
+            attachments=[img_att],
+        )
+        await _dispatch_on_message(bot, img_msg)
+        await asyncio.sleep(0)
+
+        assert nl_calls == []
+        assert len(img_msg.replies) == 1
+        img_reply = str(img_msg.replies[0]["content"])
+        m = session_url_re.search(img_reply)
+        assert m is not None, f"Expected /session/<sid> URL in reply: {img_reply}"
+        sid = m.group(1)
+        assert len(process_calls) == 1
+        assert process_calls[0]["kwargs"]["session_id"] == sid
+        assert process_calls[0]["kwargs"]["image_url"] == img_att.url
+        assert process_calls[0]["kwargs"]["title_hint"] == ""
+        assert process_calls[0]["kwargs"]["fallback_currency"] == "HKD"
+
+        # 2) @bot + image in linked group channel ("japan") -> picks grp-japan and JPY
+        japan_img_msg = FakeDiscordMessage(
+            content=f"<@!{BOT_USER_ID}>",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=japan_pay_ch,
+            guild=guild,
+            msg_id=892002,
+            attachments=[img_att],
+        )
+        await _dispatch_on_message(bot, japan_img_msg)
+        await asyncio.sleep(0)
+
+        assert nl_calls == []
+        assert len(japan_img_msg.replies) == 1
+        japan_img_reply = str(japan_img_msg.replies[0]["content"])
+        assert session_url_re.search(japan_img_reply) is not None
+        assert "(Group: **japan** · JPY)" in japan_img_reply
+        assert len(process_calls) == 2
+        assert process_calls[1]["kwargs"]["fallback_currency"] == "JPY"
+
+        # 3) @bot <text> + reply-to-message still routes to natural_language_payment unchanged
+        orig_msg = FakeDiscordMessage(
+            content="I paid 100 for lunch",
+            author=FakeAuthor(BOB_ID, "bob_dc"),
+            channel=main_pay_ch,
+            guild=guild,
+            msg_id=892010,
+        )
+        reply_text_msg = FakeDiscordMessage(
+            content=f"<@{BOT_USER_ID}> split equally",
+            author=FakeAuthor(ALICE_ID, "alice_dc"),
+            channel=main_pay_ch,
+            guild=guild,
+            msg_id=892011,
+            attachments=[img_att],
+            reference=SimpleNamespace(message_id=892010, resolved=orig_msg),
+        )
+        await _dispatch_on_message(bot, reply_text_msg)
+        assert len(nl_calls) == 1
+        assert nl_calls[0]["kwargs"]["text"] == "split equally"
+        assert nl_calls[0]["kwargs"]["referenced_text"] == "I paid 100 for lunch"
+        assert nl_calls[0]["kwargs"]["trigger_kind"] == "mention"
+        assert len(process_calls) == 2
+
+    asyncio.run(_run())
+
