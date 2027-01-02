@@ -325,7 +325,18 @@ def compute_split(
     )
 
 
-def compute_payback(
+@dataclass(frozen=True)
+class DirectPaymentResult:
+    operation: str
+    payers: list[str]
+    payee: str
+    currency: str
+    service_charge: bool
+    exchange_rate: float
+    amount: float
+
+
+def compute_direct_payment(
     payers: Sequence[str],
     payee: str,
     amount: str | int | float,
@@ -333,17 +344,20 @@ def compute_payback(
     service_charge: bool,
     valid_users: Sequence[str],
     supported_currencies: Mapping[str, str],
+    *,
+    operation: str = "owe",
     unified_currency: str = "HKD",
     exchange_rate: float = 1.0,
     round_dp: int = 3,
-) -> PaybackResult:
-    """Compute server-authoritative payback details for one or more payers paying a payee.
+) -> DirectPaymentResult:
+    """Compute server-authoritative direct `!pm`-style payment (`owe` or `payback`).
 
-    Validates payers (deduplicated preserving order), payee, self-payback exclusion,
-    currency, exchange rate, and positive amount (plain number or arithmetic expression);
-    applies the optional 10% service charge and currency conversion; and rounds to
-    ``round_dp`` decimal places.
+    Each selected payer owes or pays back the full converted amount to ``payee``,
+    matching Discord `!pm` semantics.
     """
+    if operation not in ("owe", "payback"):
+        raise SplitValidationError(f"Unsupported payment operation: {operation!r}.")
+
     valid_user_set = set(valid_users)
     if not isinstance(payee, str) or payee not in valid_user_set:
         raise SplitValidationError(f"Invalid payee: {payee!r}.")
@@ -357,11 +371,12 @@ def compute_payback(
 
     unique_payers: list[str] = []
     seen_payers: set[str] = set()
+    self_verb = "owe" if operation == "owe" else "pay back"
     for payer in payers:
         if not isinstance(payer, str) or payer not in valid_user_set:
             raise SplitValidationError(f"Invalid payer: {payer!r}.")
         if payer == payee:
-            raise SplitValidationError(f"Payer '{payer}' cannot pay back themselves.")
+            raise SplitValidationError(f"Payer '{payer}' cannot {self_verb} themselves.")
         if payer not in seen_payers:
             seen_payers.add(payer)
             unique_payers.append(payer)
@@ -388,15 +403,19 @@ def compute_payback(
         rate = 1.0
 
     parsed_amount = evaluate_amount_expression(amount)
+    amount_label = "Amount" if operation == "owe" else "Payback amount"
     if parsed_amount <= 0.0:
-        raise SplitValidationError("Payback amount must be greater than 0.")
+        raise SplitValidationError(f"{amount_label} must be greater than 0.")
 
     multiplier = (1.1 if service_charge else 1.0) * rate
     final_amount = round(parsed_amount * multiplier, round_dp)
     if not math.isfinite(final_amount) or final_amount <= 0.0:
-        raise SplitValidationError("Payback amount must be greater than 0 after conversion.")
+        raise SplitValidationError(
+            f"{amount_label} must be greater than 0 after conversion."
+        )
 
-    return PaybackResult(
+    return DirectPaymentResult(
+        operation=operation,
         payers=unique_payers,
         payee=payee,
         currency=normalized_currency,
@@ -404,4 +423,41 @@ def compute_payback(
         exchange_rate=rate,
         amount=final_amount,
     )
+
+
+def compute_payback(
+    payers: Sequence[str],
+    payee: str,
+    amount: str | int | float,
+    currency: str,
+    service_charge: bool,
+    valid_users: Sequence[str],
+    supported_currencies: Mapping[str, str],
+    unified_currency: str = "HKD",
+    exchange_rate: float = 1.0,
+    round_dp: int = 3,
+) -> PaybackResult:
+    """Compute server-authoritative payback details for one or more payers paying a payee."""
+    res = compute_direct_payment(
+        payers=payers,
+        payee=payee,
+        amount=amount,
+        currency=currency,
+        service_charge=service_charge,
+        valid_users=valid_users,
+        supported_currencies=supported_currencies,
+        operation="payback",
+        unified_currency=unified_currency,
+        exchange_rate=exchange_rate,
+        round_dp=round_dp,
+    )
+    return PaybackResult(
+        payers=res.payers,
+        payee=res.payee,
+        currency=res.currency,
+        service_charge=res.service_charge,
+        exchange_rate=res.exchange_rate,
+        amount=res.amount,
+    )
+
 

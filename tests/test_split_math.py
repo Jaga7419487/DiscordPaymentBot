@@ -5,9 +5,11 @@ import pytest
 
 from split_math import (
     DebtorShare,
+    DirectPaymentResult,
     PaybackResult,
     SplitResult,
     SplitValidationError,
+    compute_direct_payment,
     compute_payback,
     compute_split,
     evaluate_amount_expression,
@@ -562,4 +564,32 @@ def test_compute_payback_rejects_self_payback_and_non_positive():
         compute_payback(["larry"], "jaga", "abc", "HKD", False, USERS, CURRENCIES)
     with pytest.raises(SplitValidationError):
         compute_payback(["larry"], "jaga", 0.0001, "HKD", False, USERS, CURRENCIES, round_dp=3)
+
+
+def test_compute_direct_payment_owe_and_payback():
+    owe_res = compute_direct_payment(
+        payers=["larry", "741", "larry"],
+        payee="jaga",
+        amount="100*0.85",
+        currency="HKD",
+        service_charge=True,
+        valid_users=USERS,
+        supported_currencies=CURRENCIES,
+        operation="owe",
+    )
+    assert isinstance(owe_res, DirectPaymentResult)
+    assert owe_res.operation == "owe"
+    assert owe_res.payers == ["larry", "741"]
+    assert owe_res.payee == "jaga"
+    assert owe_res.amount == 93.5  # 85 * 1.1
+
+    with pytest.raises(SplitValidationError, match="cannot owe themselves"):
+        compute_direct_payment(
+            ["jaga"], "jaga", 10, "HKD", False, USERS, CURRENCIES, operation="owe"
+        )
+    with pytest.raises(SplitValidationError, match="Unsupported payment operation"):
+        compute_direct_payment(
+            ["larry"], "jaga", 10, "HKD", False, USERS, CURRENCIES, operation="split"
+        )
+
 

@@ -252,22 +252,39 @@ function isBlankItemRow(row) {
   );
 }
 
+function getOrderedUsers() {
+  if (state.defaultPayer && state.users.includes(state.defaultPayer)) {
+    return [
+      state.defaultPayer,
+      ...state.users.filter((u) => u !== state.defaultPayer),
+    ];
+  }
+  return [...state.users];
+}
+
 function createPaymentEntry() {
   const currency = state.supportedCurrencies.includes(state.unifiedCurrency)
     ? state.unifiedCurrency
     : state.supportedCurrencies[0] || FALLBACK_CURRENCY;
   return {
     uid: `entry_${nextEntryUid++}`,
-    type: "owe",
+    type: "direct", // "direct" (!pm-style Owe / Pay back) | "owe" (itemized receipt split)
+    operation: "owe", // "owe" | "payback" (for direct entries)
     currency,
     currencyTouched: false,
     serviceCharge: false,
     serviceChargeTouched: false,
-    // Owe fields
+    // Direct (!pm-style) fields
+    payers: [],
+    payee: "",
+    amountText: "",
+    reason: "",
+    paybackTouched: false,
+    // Receipt-split (itemized) fields
     payer: state.defaultPayer,
     title: "",
     items: [createItemRow()],
-    // Receipt upload fields (Owe)
+    // Receipt upload fields
     uploadId: null,
     photoObjectUrl: null,
     photoFilename: "",
@@ -275,12 +292,6 @@ function createPaymentEntry() {
     scanError: "",
     scanAbortController: null,
     scanRequestSeq: 0,
-    // Pay back fields
-    payers: [],
-    payee: "",
-    amountText: "",
-    reason: "",
-    paybackTouched: false,
   };
 }
 
@@ -884,6 +895,13 @@ function removeEntryReceiptPhoto(entry) {
   entry.scanState = "idle";
   entry.scanError = "";
 
+  const allBlank =
+    entry.items.length === 0 || entry.items.every((row) => isBlankItemRow(row));
+  if (entry.type === "owe" && allBlank && !entry.title.trim()) {
+    entry.type = "direct";
+    syncEntryModeVisuals(entry);
+  }
+
   syncEntryPhotoControls(entry);
   syncEntryScanBanner(entry);
   syncReceiptPhotoPane();
@@ -959,8 +977,18 @@ function mergeParsedReceiptIntoEntry(entry, data) {
 }
 
 async function handleReceiptFileSelected(entry, file) {
-  if (!file || state.submitting || entry.type !== "owe") {
+  if (!file || state.submitting) {
     return;
+  }
+
+  // Selecting a receipt photo switches the card into itemized receipt-split mode
+  if (entry.type !== "owe") {
+    entry.type = "owe";
+    if (!entry.payer && state.defaultPayer && state.users.includes(state.defaultPayer)) {
+      entry.payer = state.defaultPayer;
+      syncOwePayerPillSelection(entry);
+    }
+    syncEntryModeVisuals(entry);
   }
 
   cancelEntryReceiptScan(entry);
@@ -1266,10 +1294,10 @@ function handleScopeChange() {
       return;
     }
     entry.currency = nextEntry.currency;
-    if (entry.type === "payback") {
+    if (entry.type === "payback" || entry.type === "direct") {
       entry.payers = nextEntry.payers;
       entry.payee = nextEntry.payee;
-      // Also prune inactive owe fields cleanly
+      // Also prune inactive receipt-split fields cleanly
       entry.payer = userSet.has(entry.payer) ? entry.payer : state.defaultPayer;
       entry.items.forEach((row) => {
         row.owners = row.owners.filter((u) => userSet.has(u));
@@ -1282,7 +1310,7 @@ function handleScopeChange() {
           ? nextItem.owners
           : row.owners.filter((u) => userSet.has(u));
       });
-      // Also prune inactive payback fields cleanly
+      // Also prune inactive direct fields cleanly
       entry.payers = entry.payers.filter((u) => userSet.has(u));
       entry.payee = userSet.has(entry.payee) ? entry.payee : "";
     }
@@ -1295,6 +1323,7 @@ function handleScopeChange() {
       renderPaybackUserPills(entry);
       renderEntryItems(entry);
       syncEntryFxNotes(entry);
+      syncDirectPreview(entry);
     }
   });
 
@@ -1400,14 +1429,16 @@ function buildEntryCard(entry) {
   oweModeBtn.type = "button";
   oweModeBtn.className = "mode-seg-btn";
   oweModeBtn.textContent = "Owe";
-  oweModeBtn.addEventListener("click", () => switchEntryMode(entry, "owe"));
+  oweModeBtn.addEventListener("click", () =>
+    switchEntryMode(entry, "direct", "owe")
+  );
 
   const paybackModeBtn = document.createElement("button");
   paybackModeBtn.type = "button";
   paybackModeBtn.className = "mode-seg-btn";
   paybackModeBtn.textContent = "Pay back";
   paybackModeBtn.addEventListener("click", () =>
-    switchEntryMode(entry, "payback")
+    switchEntryMode(entry, "direct", "payback")
   );
 
   modeSeg.append(oweModeBtn, paybackModeBtn);
@@ -1709,26 +1740,36 @@ function buildEntryCard(entry) {
   paybackBody.className = "entry-body entry-body-payback";
   paybackBody.hidden = true;
 
+  // Live !pm-style sentence preview (e.g. "1 owe 2 $1 (gg)")
+  const directPreviewBar = document.createElement("div");
+  directPreviewBar.className = "direct-preview-bar";
+  directPreviewBar.setAttribute("aria-live", "polite");
+
+  const directPreviewText = document.createElement("span");
+  directPreviewText.className = "direct-preview-text";
+  directPreviewText.textContent = "??? owe ??? $0";
+  directPreviewBar.appendChild(directPreviewText);
+
   const pbPayersField = document.createElement("div");
   pbPayersField.className = "field-group";
   const pbPayersLabel = document.createElement("span");
   pbPayersLabel.className = "field-label";
-  pbPayersLabel.textContent = "Who paid back";
+  pbPayersLabel.textContent = "Who needs to pay?";
   const paybackPayersPills = document.createElement("div");
   paybackPayersPills.className = "pill-row";
   paybackPayersPills.setAttribute("role", "group");
-  paybackPayersPills.setAttribute("aria-label", "Select who paid back");
+  paybackPayersPills.setAttribute("aria-label", "Select who needs to pay");
   pbPayersField.append(pbPayersLabel, paybackPayersPills);
 
   const pbPayeeField = document.createElement("div");
   pbPayeeField.className = "field-group";
   const pbPayeeLabel = document.createElement("span");
   pbPayeeLabel.className = "field-label";
-  pbPayeeLabel.textContent = "Paid to";
+  pbPayeeLabel.textContent = "Who will get paid?";
   const paybackPayeePills = document.createElement("div");
   paybackPayeePills.className = "pill-row";
   paybackPayeePills.setAttribute("role", "radiogroup");
-  paybackPayeePills.setAttribute("aria-label", "Select who was paid back");
+  paybackPayeePills.setAttribute("aria-label", "Select who will get paid");
   pbPayeeField.append(pbPayeeLabel, paybackPayeePills);
 
   const pbAmountGrid = document.createElement("div");
@@ -1740,7 +1781,7 @@ function buildEntryCard(entry) {
   const pbAmountLabel = document.createElement("label");
   pbAmountLabel.className = "field-label";
   pbAmountLabel.htmlFor = pbAmountId;
-  pbAmountLabel.textContent = "Amount (each)";
+  pbAmountLabel.textContent = "Amount";
   const pbAmountWrap = document.createElement("div");
   pbAmountWrap.className = "payback-amount-wrap";
 
@@ -1748,7 +1789,7 @@ function buildEntryCard(entry) {
   paybackAmountInput.id = pbAmountId;
   paybackAmountInput.type = "text";
   paybackAmountInput.className = "text-input payback-amount-input";
-  paybackAmountInput.placeholder = "e.g. 50 or 120+35";
+  paybackAmountInput.placeholder = "e.g. 50, 100/2, or 100*0.85";
   paybackAmountInput.autocomplete = "off";
   paybackAmountInput.setAttribute("autocorrect", "off");
   paybackAmountInput.setAttribute("autocapitalize", "none");
@@ -1764,6 +1805,7 @@ function buildEntryCard(entry) {
     entry.amountText = paybackAmountInput.value;
     entry.paybackTouched = true;
     syncPaybackAmountPreview(entry);
+    syncDirectPreview(entry);
     recomputeAndRenderSummary();
   });
   paybackAmountInput.addEventListener("blur", () => {
@@ -1792,6 +1834,7 @@ function buildEntryCard(entry) {
     entry.currencyTouched = true;
     oweCurrencySelect.value = entry.currency;
     syncEntryFxNotes(entry);
+    syncDirectPreview(entry);
     recomputeAndRenderSummary();
   });
   pbCurField.append(pbCurLabel, paybackCurrencySelect);
@@ -1818,6 +1861,7 @@ function buildEntryCard(entry) {
     entry.serviceCharge = !entry.serviceCharge;
     entry.serviceChargeTouched = true;
     syncEntryServiceCharge(entry);
+    syncDirectPreview(entry);
     recomputeAndRenderSummary();
   });
   pbScField.append(pbScLabel, paybackScToggle);
@@ -1840,12 +1884,13 @@ function buildEntryCard(entry) {
   paybackReasonInput.type = "text";
   paybackReasonInput.className = "text-input";
   paybackReasonInput.maxLength = 120;
-  paybackReasonInput.placeholder = "Cash, FPS, PayMe… (optional)";
+  paybackReasonInput.placeholder = "Lunch, taxi, dinner… (optional)";
   paybackReasonInput.autocomplete = "off";
   paybackReasonInput.enterKeyHint = "done";
   paybackReasonInput.value = entry.reason;
   paybackReasonInput.addEventListener("input", () => {
     entry.reason = paybackReasonInput.value;
+    syncDirectPreview(entry);
   });
   pbReasonField.append(pbReasonLabel, paybackReasonInput);
 
@@ -1854,6 +1899,7 @@ function buildEntryCard(entry) {
   paybackValidationNote.hidden = true;
 
   paybackBody.append(
+    directPreviewBar,
     pbPayersField,
     pbPayeeField,
     pbAmountGrid,
@@ -1862,7 +1908,7 @@ function buildEntryCard(entry) {
     paybackValidationNote
   );
 
-  card.append(header, oweBody, paybackBody);
+  card.append(header, paybackBody, oweBody);
 
   state.entryRefs.set(entry.uid, {
     card,
@@ -1893,6 +1939,11 @@ function buildEntryCard(entry) {
     addItemBtn,
     oweValidationNote,
     paybackBody,
+    directPreviewBar,
+    directPreviewText,
+    pbPayersLabel,
+    pbPayeeLabel,
+    pbAmountLabel,
     paybackPayersPills,
     paybackPayeePills,
     paybackAmountInput,
@@ -1914,21 +1965,30 @@ function buildEntryCard(entry) {
   syncEntryPhotoControls(entry);
   syncEntryScanBanner(entry);
   syncPaybackAmountPreview(entry);
+  syncDirectPreview(entry);
 
   return card;
 }
 
-function switchEntryMode(entry, nextMode) {
-  if (state.submitting || entry.type === nextMode) {
+function switchEntryMode(entry, nextType, nextOperation = null) {
+  if (state.submitting) {
     return;
   }
-  if (nextMode === "payback" && entry.scanState === "scanning") {
+  const targetOp = nextOperation || entry.operation || "owe";
+  if (entry.type === nextType && (nextType !== "direct" || entry.operation === targetOp)) {
+    return;
+  }
+  if (nextType !== "owe" && entry.scanState === "scanning") {
     cancelEntryReceiptScan(entry);
   }
-  entry.type = nextMode;
+  entry.type = nextType;
+  if (nextType === "direct") {
+    entry.operation = targetOp;
+  }
   syncEntryModeVisuals(entry);
   syncEntryPhotoControls(entry);
   syncEntryScanBanner(entry);
+  syncDirectPreview(entry);
   syncReceiptPhotoPane();
   recomputeAndRenderSummary();
 }
@@ -1959,13 +2019,73 @@ function syncEntryModeVisuals(entry) {
   if (!ref) {
     return;
   }
-  const isOwe = entry.type === "owe";
-  ref.oweModeBtn.classList.toggle("is-active", isOwe);
-  ref.oweModeBtn.setAttribute("aria-pressed", String(isOwe));
-  ref.paybackModeBtn.classList.toggle("is-active", !isOwe);
-  ref.paybackModeBtn.setAttribute("aria-pressed", String(!isOwe));
-  ref.oweBody.hidden = !isOwe;
-  ref.paybackBody.hidden = isOwe;
+  const isReceipt = entry.type === "owe";
+  const isDirectOwe = entry.type === "direct" && entry.operation === "owe";
+  const isDirectPayback = entry.type === "direct" && entry.operation === "payback";
+
+  ref.oweModeBtn.classList.toggle("is-active", isDirectOwe);
+  ref.oweModeBtn.setAttribute("aria-pressed", String(isDirectOwe));
+  ref.paybackModeBtn.classList.toggle("is-active", isDirectPayback);
+  ref.paybackModeBtn.setAttribute("aria-pressed", String(isDirectPayback));
+
+  ref.paybackBody.hidden = isReceipt;
+  ref.oweBody.hidden = !isReceipt;
+
+  if (!isReceipt) {
+    if (isDirectPayback) {
+      ref.pbPayersLabel.textContent = "Who paid back?";
+      ref.paybackPayersPills.setAttribute("aria-label", "Select who paid back");
+      ref.pbPayeeLabel.textContent = "Who received it?";
+      ref.paybackPayeePills.setAttribute("aria-label", "Select who received it");
+      ref.paybackReasonInput.placeholder = "Cash, FPS, PayMe… (optional)";
+    } else {
+      ref.pbPayersLabel.textContent = "Who needs to pay?";
+      ref.paybackPayersPills.setAttribute("aria-label", "Select who needs to pay");
+      ref.pbPayeeLabel.textContent = "Who will get paid?";
+      ref.paybackPayeePills.setAttribute("aria-label", "Select who will get paid");
+      ref.paybackReasonInput.placeholder = "Lunch, taxi, dinner… (optional)";
+    }
+    ref.pbAmountLabel.textContent =
+      entry.payers.length > 1 ? "Amount (each)" : "Amount";
+  }
+}
+
+function syncDirectPreview(entry) {
+  const ref = state.entryRefs.get(entry.uid);
+  if (!ref || entry.type !== "direct") {
+    return;
+  }
+  const payersLabel = entry.payers.length > 0 ? entry.payers.join(", ") : "???";
+  const payeeLabel = entry.payee || "???";
+  const opLabel = entry.operation === "payback" ? "pay back" : "owe";
+
+  const evaluated = evaluateAmountExpression(entry.amountText);
+  let amtLabel = "$0";
+  if (evaluated !== null && evaluated > 0) {
+    const rounded = roundAmount(evaluated, 3);
+    const hasDecimals = Math.abs(rounded - Math.round(rounded)) > 1e-6;
+    amtLabel = `$${hasDecimals ? formatMoney(rounded) : String(Math.round(rounded))}`;
+  }
+
+  const cleanReason = entry.reason.trim();
+  const reasonPart = cleanReason ? ` (${cleanReason})` : "";
+  const curPart =
+    entry.currency && entry.currency !== state.unifiedCurrency
+      ? ` [${entry.currency}]`
+      : "";
+  const scPart = entry.serviceCharge ? " [+10%]" : "";
+
+  ref.directPreviewText.textContent = `${payersLabel} ${opLabel} ${payeeLabel} ${amtLabel}${reasonPart}${curPart}${scPart}`;
+  ref.pbAmountLabel.textContent =
+    entry.payers.length > 1 ? "Amount (each)" : "Amount";
+
+  const isReady =
+    entry.payers.length > 0 &&
+    Boolean(entry.payee) &&
+    !entry.payers.includes(entry.payee) &&
+    evaluated !== null &&
+    evaluated > 0;
+  ref.directPreviewBar.classList.toggle("is-ready", isReady);
 }
 
 function syncEntryPhotoControls(entry) {
@@ -1973,14 +2093,8 @@ function syncEntryPhotoControls(entry) {
   if (!ref) {
     return;
   }
-  const isOwe = entry.type === "owe";
-  ref.fileInput.disabled = !isOwe;
-  if (!isOwe) {
-    ref.receiptUploadBtn.hidden = true;
-    ref.receiptPhotoControls.hidden = true;
-    return;
-  }
-  const hasPhoto = Boolean(entry.photoObjectUrl);
+  ref.fileInput.disabled = false;
+  const hasPhoto = entry.type === "owe" && Boolean(entry.photoObjectUrl);
   ref.receiptUploadBtn.hidden = hasPhoto;
   ref.receiptPhotoControls.hidden = !hasPhoto;
   if (hasPhoto) {
@@ -2058,7 +2172,7 @@ function renderOwePayerPills(entry) {
     return;
   }
   ref.owePayerPills.replaceChildren();
-  for (const user of state.users) {
+  for (const user of getOrderedUsers()) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "pill-btn";
@@ -2104,7 +2218,7 @@ function renderPaybackUserPills(entry) {
   ref.paybackPayersPills.replaceChildren();
   ref.paybackPayeePills.replaceChildren();
 
-  for (const user of state.users) {
+  for (const user of getOrderedUsers()) {
     const payerBtn = document.createElement("button");
     payerBtn.type = "button";
     payerBtn.className = "pill-btn";
@@ -2125,6 +2239,7 @@ function renderPaybackUserPills(entry) {
         entry.payers.splice(idx, 1);
       }
       syncPaybackUserPillSelection(entry);
+      syncDirectPreview(entry);
       recomputeAndRenderSummary();
     });
     ref.paybackPayersPills.appendChild(payerBtn);
@@ -2146,6 +2261,7 @@ function renderPaybackUserPills(entry) {
         entry.payers.splice(existingIdx, 1);
       }
       syncPaybackUserPillSelection(entry);
+      syncDirectPreview(entry);
       recomputeAndRenderSummary();
     });
     ref.paybackPayeePills.appendChild(payeeBtn);
@@ -2333,7 +2449,7 @@ function buildItemCard(entry, row) {
   ownersRow.setAttribute("aria-label", "Item owners");
 
   const ownerButtons = new Map();
-  for (const user of state.users) {
+  for (const user of getOrderedUsers()) {
     const ownerBtn = document.createElement("button");
     ownerBtn.type = "button";
     ownerBtn.className = "pill-btn";
@@ -2485,6 +2601,17 @@ function syncItemRowVisuals(entry, row, errorText = null) {
 
 function buildBatchSummaryInput() {
   return state.entries.map((entry) => {
+    if (entry.type === "direct") {
+      return {
+        type: "direct",
+        operation: entry.operation,
+        payers: entry.payers,
+        payee: entry.payee,
+        amount: entry.amountText,
+        currency: entry.currency,
+        serviceCharge: entry.serviceCharge,
+      };
+    }
     if (entry.type === "payback") {
       return {
         type: "payback",
@@ -2669,22 +2796,11 @@ function recomputeAndRenderSummary() {
     }
   });
 
-  // High-level validation banner only for batch-level errors (e.g. > max entries or negative net totals)
+  // High-level validation banner only for batch-level errors (e.g. > max entries)
   if (state.entries.length > MAX_BATCH_ENTRIES) {
     globalBannerErrors.push(
       `A maximum of ${MAX_BATCH_ENTRIES} payment entries is allowed per batch.`
     );
-  }
-  for (const res of summary.entryResults) {
-    if (res.type === "owe" && res.negativeDebtors?.length > 0) {
-      for (const neg of res.negativeDebtors) {
-        const prefix =
-          state.entries.length > 1 ? `Payment #${res.index + 1}: ` : "";
-        globalBannerErrors.push(
-          `${prefix}${neg.debtor} has a negative net total (${neg.amount.toFixed(2)}). Adjust discounts or owners.`
-        );
-      }
-    }
   }
 
   if (globalBannerErrors.length > 0) {
@@ -2868,7 +2984,9 @@ function renderSubmittedView(session) {
     leftTitle.className = "submitted-entry-heading";
 
     const badge = document.createElement("span");
-    const isPayback = entry.type === "payback";
+    const isDirect = entry.type === "direct";
+    const isPayback =
+      entry.type === "payback" || (isDirect && entry.operation === "payback");
     badge.className = isPayback
       ? "entry-type-badge is-payback"
       : "entry-type-badge";
@@ -2876,9 +2994,10 @@ function renderSubmittedView(session) {
 
     const headingText = document.createElement("h2");
     headingText.className = "section-title";
-    const entryLabel = isPayback
-      ? (entry.reason || "").trim()
-      : (entry.title || "").trim();
+    const entryLabel =
+      isDirect || entry.type === "payback"
+        ? (entry.reason || "").trim()
+        : (entry.title || "").trim();
     headingText.textContent = entryLabel
       ? `Payment #${index + 1} · ${entryLabel}`
       : `Payment #${index + 1}`;
@@ -2905,10 +3024,11 @@ function renderSubmittedView(session) {
     const list = document.createElement("div");
     list.className = "breakdown-list";
 
-    if (isPayback) {
+    if (isDirect || entry.type === "payback") {
       const payers = Array.isArray(entry.payers) ? entry.payers : [];
       const payee = entry.payee || "payee";
       const amount = Number(entry.amount) || 0;
+      const verb = isPayback ? "pays back" : "owes";
       for (const payer of payers) {
         const rowEl = document.createElement("div");
         rowEl.className = "breakdown-row";
@@ -2919,7 +3039,7 @@ function renderSubmittedView(session) {
 
         const sub = document.createElement("span");
         sub.className = "breakdown-subtext";
-        sub.textContent = `pays back ${payee}`;
+        sub.textContent = `${verb} ${payee}`;
         left.appendChild(sub);
 
         const amt = document.createElement("span");
@@ -2985,6 +3105,18 @@ async function handleSubmitBatch() {
     sessionId: state.sessionId,
     ledgerId: state.ledgerId,
     entries: state.entries.map((entry) => {
+      if (entry.type === "direct") {
+        return {
+          type: "direct",
+          operation: entry.operation,
+          payers: [...entry.payers],
+          payee: entry.payee,
+          amount: evaluateAmountExpression(entry.amountText),
+          currency: entry.currency,
+          serviceCharge: entry.serviceCharge,
+          reason: entry.reason.trim(),
+        };
+      }
       if (entry.type === "payback") {
         return {
           type: "payback",

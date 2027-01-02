@@ -5,6 +5,7 @@ import {
   applyScopeChange,
   applyScopeChangeToEntries,
   computeBatchSummary,
+  computeClientDirectPayment,
   computeClientPayback,
   computeClientSplit,
   evaluateAmountExpression,
@@ -549,5 +550,86 @@ test("computeBatchSummary combines owe and payback transfers and fails on invali
   assert.equal(tooMany.ok, false);
   assert.ok(tooMany.errors.some((e) => e.includes("15")));
 });
+
+test("computeClientDirectPayment and computeBatchSummary support !pm-style direct owe and payback entries", () => {
+  const directOwe = computeClientDirectPayment({
+    operation: "owe",
+    payers: ["1", "3", "1"],
+    payee: "2",
+    amount: "100*0.85",
+    serviceCharge: true,
+    validUsers: ["1", "2", "3"],
+  });
+  assert.equal(directOwe.ok, true);
+  assert.equal(directOwe.operation, "owe");
+  assert.deepEqual(directOwe.payers, ["1", "3"]);
+  assert.equal(directOwe.payee, "2");
+  assert.equal(directOwe.amount, 93.5);
+
+  const selfOwe = computeClientDirectPayment({
+    operation: "owe",
+    payers: ["2"],
+    payee: "2",
+    amount: "10",
+    validUsers: ["1", "2"],
+  });
+  assert.equal(selfOwe.ok, false);
+  assert.ok(selfOwe.errors.some((e) => e.includes("cannot owe themselves")));
+
+  const missingOwe = computeClientDirectPayment({
+    operation: "owe",
+    payers: [],
+    payee: "",
+    amount: "",
+    validUsers: ["1", "2"],
+  });
+  assert.equal(missingOwe.ok, false);
+  assert.ok(missingOwe.errors.some((e) => e.includes("who needs to pay")));
+  assert.ok(missingOwe.errors.some((e) => e.includes("who will get paid")));
+
+  const batch = computeBatchSummary({
+    validUsers: ["1", "2", "3"],
+    entries: [
+      {
+        type: "direct",
+        operation: "owe",
+        payers: ["1", "3"],
+        payee: "2",
+        amount: "1",
+        currency: "HKD",
+        serviceCharge: false,
+      },
+      {
+        type: "direct",
+        operation: "payback",
+        payers: ["1"],
+        payee: "2",
+        amount: "10",
+        currency: "HKD",
+        serviceCharge: false,
+      },
+    ],
+  });
+  assert.equal(batch.ok, true);
+  assert.deepEqual(batch.transfers, [
+    { entryIndex: 0, type: "owe", from: "1", to: "2", amount: 1, currency: "HKD" },
+    { entryIndex: 0, type: "owe", from: "3", to: "2", amount: 1, currency: "HKD" },
+    { entryIndex: 1, type: "payback", from: "1", to: "2", amount: 10, currency: "HKD" },
+  ]);
+
+  const switched = applyScopeChangeToEntries({
+    scope: { ledgerId: "g1", baseCurrency: "JPY", users: ["1", "2"], defaultPayer: "2" },
+    prevBaseCurrency: "HKD",
+    entries: [
+      { type: "direct", operation: "owe", payers: ["1", "3"], payee: "3", currency: "HKD" },
+      { type: "direct", operation: "payback", payers: ["1"], payee: "2", currency: "USD" },
+    ],
+  });
+  assert.deepEqual(switched.entries[0].payers, ["1"]);
+  assert.equal(switched.entries[0].payee, "");
+  assert.equal(switched.entries[0].currency, "JPY");
+  assert.equal(switched.entries[1].currency, "USD");
+});
+
 
 

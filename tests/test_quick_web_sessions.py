@@ -748,3 +748,111 @@ def test_session_cleanup_loop_prunes_upload_buffer():
 
     asyncio.run(_run())
 
+
+def test_submit_batch_direct_pm_entries_real_ledger():
+    """Verify direct !pm-style entries ('1 owe 2 1', '1,3 owe 2 50', '1 pay back 2 20')."""
+    from payment.ledger import PaymentLedger
+    from payment.pipeline import PaymentPipeline
+
+    async def _run():
+        store, _, _ = _make_store()
+        bus = SessionEventBus()
+        buf = UploadBuffer()
+        doc = create_quick_web_session(
+            store,
+            discord_info={
+                "userId": "111",
+                "userName": "jaga",
+                "channelId": str(PAYMENT_CHANNEL_ID),
+                "messageId": "1455212140129685575",
+            },
+            users=["1", "2", "3"],
+            default_payer="2",
+            guild_id=None,
+            default_ledger_id="main",
+            scopes=None,
+        )
+        sid = doc["sessionId"]
+
+        class FakeRepo:
+            def save_payment_records(self, *args, **kwargs):
+                return None
+
+            def write_log(self, log_type, channel, entered_by, cmd, timestamp, **kwargs):
+                return "log-1"
+
+            def update_log(self, doc_ref, **kwargs):
+                return None
+
+        ledger = PaymentLedger(FakeRepo(), initial_records={"1": 0.0, "2": 0.0, "3": 0.0})
+        orig_msg = FakeDiscordMessage(msg_id=1455212140129685575)
+        payment_ch = FakeDiscordChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg)
+        log_ch = FakeDiscordChannel(LOG_CHANNEL_ID)
+        bot = FakeDiscordBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+        pipeline = PaymentPipeline(ledger, FakeRepo(), undo_view_cls=FakeUndoView)
+
+        res = await submit_batch_session(
+            {
+                "sessionId": sid,
+                "entries": [
+                    {
+                        "type": "direct",
+                        "operation": "owe",
+                        "payers": ["1"],
+                        "payee": "2",
+                        "amount": "1",
+                        "currency": "HKD",
+                        "serviceCharge": False,
+                        "reason": "gg",
+                    },
+                    {
+                        "type": "direct",
+                        "operation": "owe",
+                        "payers": ["1", "3"],
+                        "payee": "2",
+                        "amount": "100/2",
+                        "currency": "HKD",
+                        "serviceCharge": False,
+                        "reason": "dinner",
+                    },
+                    {
+                        "type": "direct",
+                        "operation": "payback",
+                        "payers": ["1"],
+                        "payee": "2",
+                        "amount": 20,
+                        "currency": "HKD",
+                        "serviceCharge": False,
+                        "reason": "cash",
+                    },
+                ],
+            },
+            bot,
+            store,
+            bus,
+            upload_buffer=buf,
+            payment_pipeline=pipeline,
+        )
+
+        assert res["status"] == "SUBMITTED"
+        # Entry 1: 1 -1, 2 +1
+        # Entry 2 (!pm each semantics): 1 -50, 3 -50, 2 +100
+        # Entry 3 (pay back): 1 +20, 2 -20
+        # Net: 1 = -31, 2 = +81, 3 = -50 (zero-sum)
+        assert ledger.records == {"1": -31.0, "2": 81.0, "3": -50.0}
+        entries_summary = res["submittedResult"]["entries"]
+        assert [e["type"] for e in entries_summary] == ["direct", "direct", "direct"]
+        assert [e["operation"] for e in entries_summary] == ["owe", "owe", "payback"]
+        assert entries_summary[0]["amount"] == 1.0
+        assert entries_summary[1]["payers"] == ["1", "3"]
+        assert entries_summary[1]["amount"] == 50.0
+        assert entries_summary[2]["amount"] == 20.0
+        await asyncio.sleep(0.05)
+        assert len(log_ch.sent) == 3
+        assert "1 owe 2 $1.0 (gg)" in log_ch.sent[0]["content"]
+        assert "1,3 owe 2 $50.0 (dinner)" in log_ch.sent[1]["content"]
+        assert "1 pay back 2 $20.0 (cash)" in log_ch.sent[2]["content"]
+
+    asyncio.run(_run())
+
+

@@ -359,3 +359,21 @@ Both backend (`evaluate_amount_expression` in `src/split_math.py`) and frontend 
 - Exact Discord audit log `command_text` formatting for quick-web batches (e.g., `@bot (web)` or `@bot (web) <first title>`).
 - Exact test file organization and test fixtures across `tests/` (pytest) and `tests/test_frontend_math.mjs` (Node).
 - Helper decomposition inside `src/session_service.py` and `src/split_math.py` to keep `submit_session` and `submit_batch_session` sharing scope/guild validation cleanly without altering `/api/submit` behavior.
+
+---
+
+## 7. Post-Review UX Refinement (`!pm`-Style Default Card)
+
+Based on hands-on user testing of `/pay`:
+
+- **Default card mode (`type: "direct"`):** Each new payment card opens directly in a `!pm`-style form (rather than an itemized receipt splitter with `+`/`−` discount toggles):
+  - Live sentence preview bar at the top of the card (e.g. `1 owe 2 $1 (gg)` or `1, 3 pay back 2 $50 (cash) [JPY] [+10%]`).
+  - Dynamic row labels aligned with the sentence order (`<Row 1> owe/pay back <Row 2>`):
+    - `Owe`: **`Who needs to pay?`** (multi-select) and **`Who will get paid?`** (single-select).
+    - `Pay back`: **`Who paid back?`** (multi-select) and **`Who received it?`** (single-select).
+  - Exact `!pm` multi-select semantics: selecting multiple users in Row 1 with amount `X` records each selected user owing or paying back `X` (label updates to `Amount (each)` when `> 1` user is selected).
+  - Inline `Amount` (supporting arithmetic expressions like `100/2`, `100*0.85`), `Currency`, `+10%`, and optional `Reason` without a modal.
+  - Caller-first pill ordering (matching `!pm`'s `list_to_options`), starting unselected (`??? owe ??? $0`).
+- **Receipt-split mode (`type: "owe"`):** Clicking `📷 Receipt` on any card uploads a receipt photo, reveals the pinned zoomable receipt viewer, and switches that card into the itemized receipt-splitter view (with `Owe`/`Pay back` buttons in the header cleanly switching back to direct mode if desired).
+- **Single-location validation:** Per-entry validation messages appear only inside their own card's `.entry-validation-note` (not duplicated into `#validation-banner`).
+

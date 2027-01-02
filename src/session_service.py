@@ -39,6 +39,7 @@ from session_store import (
 )
 from split_math import (
     SplitValidationError,
+    compute_direct_payment,
     compute_payback,
     compute_split,
     normalize_split_items,
@@ -1248,6 +1249,50 @@ async def submit_batch_session(
                         "prelim": prelim,
                     }
                 )
+            elif entry_type == "direct":
+                raw_op = entry.get("operation", "owe")
+                if not isinstance(raw_op, str) or raw_op not in ("owe", "payback"):
+                    raise SplitValidationError(
+                        f"Entry #{idx}: operation must be 'owe' or 'payback'."
+                    )
+                raw_reason = entry.get("reason")
+                if raw_reason is None:
+                    clean_reason = ""
+                elif isinstance(raw_reason, str):
+                    clean_reason = " ".join(raw_reason.split())[:MAX_TITLE_LENGTH]
+                else:
+                    raise SplitValidationError(
+                        f"Entry #{idx}: reason must be a string."
+                    )
+
+                service_charge = entry.get("serviceCharge", False)
+                if not isinstance(service_charge, bool):
+                    raise SplitValidationError(
+                        f"Entry #{idx}: serviceCharge must be a boolean."
+                    )
+
+                prelim = compute_direct_payment(
+                    payers=entry.get("payers"),
+                    payee=entry.get("payee"),
+                    amount=entry.get("amount"),
+                    currency=entry.get("currency", ctx.base_currency),
+                    service_charge=service_charge,
+                    valid_users=ctx.valid_users,
+                    supported_currencies=SUPPORTED_CURRENCY,
+                    operation=raw_op,
+                    unified_currency=ctx.base_currency,
+                    exchange_rate=1.0,
+                    round_dp=ROUND_OFF_DP,
+                )
+                validated_entries.append(
+                    {
+                        "type": "direct",
+                        "operation": raw_op,
+                        "reason": clean_reason,
+                        "amount": entry.get("amount"),
+                        "prelim": prelim,
+                    }
+                )
             elif entry_type == "payback":
                 raw_reason = entry.get("reason")
                 if raw_reason is None:
@@ -1369,6 +1414,71 @@ async def submit_batch_session(
                             {"debtor": r.debtor, "amount": r.amount}
                             for r in split_result.records
                         ],
+                    }
+                )
+            elif validated["type"] == "direct":
+                prelim = validated["prelim"]
+                clean_reason = validated["reason"]
+                operation = validated["operation"]
+                if not first_label and clean_reason:
+                    first_label = clean_reason
+                rate = fx_rates[prelim.currency]
+                if prelim.currency != ctx.base_currency:
+                    direct_result = compute_direct_payment(
+                        payers=prelim.payers,
+                        payee=prelim.payee,
+                        amount=validated["amount"],
+                        currency=prelim.currency,
+                        service_charge=prelim.service_charge,
+                        valid_users=ctx.valid_users,
+                        supported_currencies=SUPPORTED_CURRENCY,
+                        operation=operation,
+                        unified_currency=ctx.base_currency,
+                        exchange_rate=rate,
+                        round_dp=ROUND_OFF_DP,
+                    )
+                else:
+                    direct_result = prelim
+
+                payers_csv = ",".join(direct_result.payers)
+                reason_text = reason_fn(clean_reason)
+                currency_text = _format_currency_text(
+                    currency_fn,
+                    direct_result.currency,
+                    direct_result.exchange_rate,
+                    ctx.base_currency,
+                )
+                is_owe = operation == "owe"
+                op_text = "owe" if is_owe else "pay back"
+                # Match PaymentPipeline.prepare_drafts: owe transfers payers -> payee;
+                # pay back swaps direction so payee's receivable drops and payers' debt drops.
+                ledger_payers = payers_csv if is_owe else direct_result.payee
+                ledger_payees = direct_result.payee if is_owe else payers_csv
+                prepared.append(
+                    PreparedPayment(
+                        draft=None,
+                        payers=ledger_payers,
+                        payees=ledger_payees,
+                        operation_text=op_text,
+                        actual_amount=direct_result.amount,
+                        reason_text=reason_text,
+                        log_content=(
+                            f"{scope_prefix}{ctx.submitted_by}: {payers_csv} {op_text} {direct_result.payee} "
+                            f"${direct_result.amount}{base_cur_suffix}{reason_text}{currency_text}"
+                        ),
+                    )
+                )
+                entries_summary.append(
+                    {
+                        "type": "direct",
+                        "operation": operation,
+                        "payers": list(direct_result.payers),
+                        "payee": direct_result.payee,
+                        "reason": clean_reason,
+                        "currency": direct_result.currency,
+                        "serviceCharge": direct_result.service_charge,
+                        "exchangeRate": direct_result.exchange_rate,
+                        "amount": direct_result.amount,
                     }
                 )
             else:

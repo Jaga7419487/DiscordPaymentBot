@@ -1824,3 +1824,31 @@ select:focus-visible {
   }
 }
 
+/* Live !pm-style sentence preview bar inside direct payment cards */
+.direct-preview-bar {
+  display: flex;
+  align-items: center;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-left: 3.5px solid #c57cee;
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.direct-preview-bar.is-ready {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  border-left-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.direct-preview-text {
+  font-variant-numeric: tabular-nums;
+}
+
+

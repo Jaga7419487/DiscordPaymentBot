@@ -425,10 +425,11 @@ export function applyScopeChange({
 }
 
 /**
- * Mirror `src/split_math.py::compute_payback` on the client for instant preview
- * and inline validation before submission.
+ * Mirror `src/split_math.py::compute_direct_payment` on the client for direct
+ * `!pm`-style `owe` and `payback` entries.
  */
-export function computeClientPayback({
+export function computeClientDirectPayment({
+  operation = "owe",
   payers = [],
   payee = "",
   amount = null,
@@ -436,7 +437,12 @@ export function computeClientPayback({
   validUsers = null,
   roundDp = 3,
 } = {}) {
+  const isPayback = operation === "payback";
   const errors = [];
+  if (operation !== "owe" && operation !== "payback") {
+    errors.push(`Unsupported payment operation: ${String(operation)}.`);
+  }
+
   const validUserSet = Array.isArray(validUsers) ? new Set(validUsers) : null;
 
   const hasValidPayee =
@@ -448,7 +454,9 @@ export function computeClientPayback({
     errors.push(
       typeof payee === "string" && payee.trim().length > 0
         ? `Invalid payee: ${payee}.`
-        : "Select who was paid back."
+        : isPayback
+          ? "Select who received it."
+          : "Select who will get paid."
     );
   }
 
@@ -476,23 +484,34 @@ export function computeClientPayback({
   if (hasUnknownPayer) {
     errors.push("Remove unknown payers.");
   } else if (uniquePayers.length === 0) {
-    errors.push("Select at least one person who paid back.");
+    errors.push(
+      isPayback
+        ? "Select at least one person who paid back."
+        : "Select at least one person who needs to pay."
+    );
   }
 
   if (hasValidPayee && seenPayers.has(payee)) {
-    errors.push(`${payee} cannot pay back themselves.`);
+    errors.push(
+      isPayback
+        ? `${payee} cannot pay back themselves.`
+        : `${payee} cannot owe themselves.`
+    );
   }
 
   const evaluated = evaluateAmountExpression(amount);
   let finalAmount = 0;
+  const amountErr = isPayback
+    ? "Enter a positive payback amount."
+    : "Enter a positive amount.";
   if (evaluated === null || evaluated <= 0) {
-    errors.push("Enter a positive payback amount.");
+    errors.push(amountErr);
   } else {
     const multiplier = serviceCharge ? 1.1 : 1.0;
     const rounded = roundAmount(evaluated * multiplier, roundDp);
     if (!Number.isFinite(rounded) || rounded <= 0) {
       finalAmount = 0;
-      errors.push("Enter a positive payback amount.");
+      errors.push(amountErr);
     } else {
       finalAmount = rounded;
     }
@@ -507,6 +526,7 @@ export function computeClientPayback({
 
   return {
     ok,
+    operation: isPayback ? "payback" : "owe",
     payers: uniquePayers,
     payee: hasValidPayee ? payee : "",
     amount: finalAmount,
@@ -515,7 +535,37 @@ export function computeClientPayback({
 }
 
 /**
- * Apply a scope (ledger/group) switch across mixed `owe` and `payback` entries:
+ * Mirror `src/split_math.py::compute_payback` on the client for instant preview
+ * and inline validation before submission.
+ */
+export function computeClientPayback({
+  payers = [],
+  payee = "",
+  amount = null,
+  serviceCharge = false,
+  validUsers = null,
+  roundDp = 3,
+} = {}) {
+  const res = computeClientDirectPayment({
+    operation: "payback",
+    payers,
+    payee,
+    amount,
+    serviceCharge,
+    validUsers,
+    roundDp,
+  });
+  return {
+    ok: res.ok,
+    payers: res.payers,
+    payee: res.payee,
+    amount: res.amount,
+    errors: res.errors,
+  };
+}
+
+/**
+ * Apply a scope (ledger/group) switch across mixed `direct`, `owe`, and `payback` entries:
  * prunes non-members from every entry's payers/payee/item owners without mutating
  * input entries, and updates entry currencies that matched `prevBaseCurrency` while
  * preserving explicitly chosen foreign currencies.
@@ -558,7 +608,7 @@ export function applyScopeChangeToEntries({
             ? unifiedCurrency
             : entryCur;
 
-        if (entry?.type === "payback") {
+        if (entry?.type === "payback" || entry?.type === "direct") {
           const nextPayers = Array.isArray(entry.payers)
             ? entry.payers.filter((payer) => userSet.has(payer))
             : [];
@@ -605,7 +655,7 @@ export function applyScopeChangeToEntries({
 }
 
 /**
- * Validate and summarize a mixed batch of `owe` and `payback` entries.
+ * Validate and summarize a mixed batch of `direct`, `owe`, and `payback` entries.
  * Fails if entries is empty, exceeds `MAX_BATCH_ENTRIES`, or if any entry has errors.
  */
 export function computeBatchSummary({
@@ -636,6 +686,37 @@ export function computeBatchSummary({
       typeof entry?.currency === "string" && entry.currency.trim()
         ? entry.currency.trim().toUpperCase()
         : "";
+
+    if (rawType === "direct") {
+      const op = entry?.operation === "payback" ? "payback" : "owe";
+      const res = computeClientDirectPayment({
+        operation: entry?.operation ?? "owe",
+        payers: entry?.payers,
+        payee: entry?.payee,
+        amount: entry?.amount,
+        serviceCharge: Boolean(entry?.serviceCharge),
+        validUsers,
+        roundDp,
+      });
+      entryResults.push({ index, type: "direct", currency, ...res });
+      if (res.ok) {
+        for (const payer of res.payers) {
+          transfers.push({
+            entryIndex: index,
+            type: op,
+            from: payer,
+            to: res.payee,
+            amount: res.amount,
+            currency,
+          });
+        }
+      } else {
+        for (const msg of res.errors) {
+          errors.push(multiEntry ? `Payment #${index + 1}: ${msg}` : msg);
+        }
+      }
+      return;
+    }
 
     if (rawType === "payback") {
       const res = computeClientPayback({
