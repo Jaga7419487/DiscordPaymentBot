@@ -89,7 +89,10 @@ def evaluate_amount_expression(raw: str | int | float) -> float:
         raise SplitValidationError("Amount must be a finite number or arithmetic expression.")
 
     if isinstance(raw, (int, float)):
-        val = float(raw)
+        try:
+            val = float(raw)
+        except OverflowError as exc:
+            raise SplitValidationError("Amount must be a finite number.") from exc
         if not math.isfinite(val):
             raise SplitValidationError("Amount must be a finite number.")
         return 0.0 if val == 0.0 else val
@@ -200,8 +203,15 @@ def normalize_split_items(items: Sequence[Mapping]) -> list[dict]:
                 raise SplitValidationError(f"Item #{index} has an invalid price: {exc}") from exc
         elif isinstance(raw_price, bool) or not isinstance(raw_price, (int, float)):
             raise SplitValidationError(f"Item #{index} has an invalid price.")
-        elif not math.isfinite(float(raw_price)):
-            raise SplitValidationError(f"Item #{index} must have a finite non-zero price.")
+        else:
+            try:
+                numeric_price = float(raw_price)
+            except OverflowError as exc:
+                raise SplitValidationError(
+                    f"Item #{index} must have a finite non-zero price."
+                ) from exc
+            if not math.isfinite(numeric_price):
+                raise SplitValidationError(f"Item #{index} must have a finite non-zero price.")
 
         normalized_items.append(normalized)
 
@@ -364,7 +374,10 @@ def compute_payback(
 
     if isinstance(exchange_rate, bool) or not isinstance(exchange_rate, (int, float)):
         raise SplitValidationError("Exchange rate must be a finite positive number.")
-    rate = float(exchange_rate)
+    try:
+        rate = float(exchange_rate)
+    except OverflowError as exc:
+        raise SplitValidationError("Exchange rate must be a finite positive number.") from exc
     if not math.isfinite(rate) or rate <= 0:
         raise SplitValidationError("Exchange rate must be a finite positive number.")
 

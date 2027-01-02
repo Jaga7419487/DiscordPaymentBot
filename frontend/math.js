@@ -489,9 +489,12 @@ export function computeClientPayback({
     errors.push("Enter a positive payback amount.");
   } else {
     const multiplier = serviceCharge ? 1.1 : 1.0;
-    finalAmount = roundAmount(evaluated * multiplier, roundDp);
-    if (finalAmount <= 0) {
+    const rounded = roundAmount(evaluated * multiplier, roundDp);
+    if (!Number.isFinite(rounded) || rounded <= 0) {
+      finalAmount = 0;
       errors.push("Enter a positive payback amount.");
+    } else {
+      finalAmount = rounded;
     }
   }
 
@@ -499,6 +502,7 @@ export function computeClientPayback({
     errors.length === 0 &&
     hasValidPayee &&
     uniquePayers.length > 0 &&
+    Number.isFinite(finalAmount) &&
     finalAmount > 0;
 
   return {

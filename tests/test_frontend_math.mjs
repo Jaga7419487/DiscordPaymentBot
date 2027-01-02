@@ -372,6 +372,18 @@ test("computeClientPayback validates dedup, SC +10%, self-payback, and non-posit
     validUsers: ["jaga", "larry"],
   });
   assert.equal(unknownUser.ok, false);
+
+  const overflowAfterRound = computeClientPayback({
+    payers: ["larry"],
+    payee: "jaga",
+    amount: 1e306,
+    serviceCharge: false,
+    validUsers: ["jaga", "larry"],
+    roundDp: 3,
+  });
+  assert.equal(overflowAfterRound.ok, false);
+  assert.equal(overflowAfterRound.amount, 0);
+  assert.ok(overflowAfterRound.errors.length > 0);
 });
 
 test("applyScopeChangeToEntries prunes non-members across mixed entries and preserves explicit foreign currency", () => {

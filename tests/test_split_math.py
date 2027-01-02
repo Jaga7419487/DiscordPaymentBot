@@ -436,6 +436,8 @@ def test_evaluate_amount_expression_valid_and_fullwidth():
         float("inf"),
         float("-inf"),
         float("nan"),
+        10**400,
+        -(10**400),
     ],
 )
 def test_evaluate_amount_expression_rejects_invalid(bad):
@@ -485,6 +487,7 @@ def test_normalize_split_items_evaluates_strings_and_preserves_numbers():
         [{"name": "None price", "price": None, "owners": ["larry"]}],
         [{"name": "NaN price", "price": float("nan"), "owners": ["larry"]}],
         [{"name": "Inf price", "price": float("inf"), "owners": ["larry"]}],
+        [{"name": "Oversized int price", "price": 10**400, "owners": ["larry"]}],
     ],
 )
 def test_normalize_split_items_rejects_invalid(bad_items):
@@ -551,6 +554,10 @@ def test_compute_payback_rejects_self_payback_and_non_positive():
         compute_payback(["larry"], "jaga", 50, "XYZ", False, USERS, CURRENCIES)
     with pytest.raises(SplitValidationError):
         compute_payback(["larry"], "jaga", 50, "USD", False, USERS, CURRENCIES, exchange_rate=0)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", 50, "USD", False, USERS, CURRENCIES, exchange_rate=10**400)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", 10**400, "HKD", False, USERS, CURRENCIES)
     with pytest.raises(SplitValidationError):
         compute_payback(["larry"], "jaga", "abc", "HKD", False, USERS, CURRENCIES)
     with pytest.raises(SplitValidationError):
