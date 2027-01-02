@@ -3,6 +3,7 @@ from collections.abc import Callable
 import copy
 from datetime import datetime, timedelta, timezone
 import re
+import threading
 from typing import Any
 
 from firebase_admin import firestore
@@ -82,6 +83,19 @@ class SessionStore:
         self.stale_processing_seconds = stale_processing_seconds
         self.clock = clock
         self.transaction_runner = transaction_runner
+        self._cache_lock = threading.RLock()
+        self._cache: dict[str, dict] = {}
+        self._pending_persist: dict[str, dict] = {}
+        self._flush_locks: dict[str, threading.Lock] = {}
+
+    @staticmethod
+    def _should_cache(doc: dict, *, defer_persist: bool = False) -> bool:
+        return defer_persist or doc.get("mode") == "quick_web"
+
+    def _update_cache_if_tracked(self, session_id: str, doc: dict) -> None:
+        with self._cache_lock:
+            if session_id in self._cache or self._should_cache(doc):
+                self._cache[session_id] = copy.deepcopy(doc)
 
     @staticmethod
     def _validate_session_id(session_id: str, *, for_create: bool = False) -> None:
@@ -159,25 +173,29 @@ class SessionStore:
         self,
         session_id: str,
         discord_info: dict,
-        image_url: str,
-        users: list[str],
-        default_payer: str | None,
-        title_hint: str,
+        image_url: str | None = None,
+        users: list[str] | None = None,
+        default_payer: str | None = None,
+        title_hint: str = "",
         guild_id: str | None = None,
         default_ledger_id: str | None = None,
         scopes: list[dict] | None = None,
+        status: str = "PROCESSING",
+        mode: str = "receipt",
+        defer_persist: bool = False,
     ) -> dict:
         self._validate_session_id(session_id, for_create=True)
         now = self._now()
         expires_at = now + timedelta(seconds=self.ttl_seconds)
         doc: dict[str, Any] = {
             "sessionId": session_id,
-            "status": "PROCESSING",
+            "mode": mode,
+            "status": status,
             "createdAt": now,
             "expiresAt": expires_at,
             "discordInfo": copy.deepcopy(discord_info),
             "imageUrl": image_url,
-            "users": list(users),
+            "users": list(users or ()),
             "defaultPayer": default_payer,
             "titleHint": title_hint,
             "payload": None,
@@ -192,11 +210,74 @@ class SessionStore:
             doc["defaultLedgerId"] = str(default_ledger_id)
         if scopes is not None:
             doc["scopes"] = copy.deepcopy(scopes)
-        self.collection_ref.document(session_id).set(doc)
+
+        if defer_persist:
+            with self._cache_lock:
+                self._cache[session_id] = copy.deepcopy(doc)
+                self._pending_persist[session_id] = copy.deepcopy(doc)
+        else:
+            self.collection_ref.document(session_id).set(doc)
+            if self._should_cache(doc):
+                with self._cache_lock:
+                    self._cache[session_id] = copy.deepcopy(doc)
         return copy.deepcopy(doc)
+
+    def get_cached_session(self, session_id: str) -> dict | None:
+        """Fast non-blocking cache hit; raises SessionExpiredError if expired, None on miss."""
+        self._validate_session_id(session_id)
+        with self._cache_lock:
+            cached = self._cache.get(session_id)
+            if cached is None:
+                return None
+            if self._is_expired(self._now(), cached.get("expiresAt")):
+                self._cache.pop(session_id, None)
+                self._pending_persist.pop(session_id, None)
+                raise SessionExpiredError(f"Session '{session_id}' has expired.")
+            return copy.deepcopy(cached)
+
+    def flush_deferred_session(self, session_id: str) -> bool:
+        """Persist a pending deferred session to Firestore without overwriting claimed/submitted state."""
+        self._validate_session_id(session_id)
+        with self._cache_lock:
+            if session_id not in self._pending_persist:
+                return False
+            flush_lock = self._flush_locks.setdefault(session_id, threading.Lock())
+
+        with flush_lock:
+            with self._cache_lock:
+                doc = self._pending_persist.get(session_id)
+                if doc is None:
+                    return False
+                cached = self._cache.get(session_id)
+                if cached is not None and cached.get("status") in (
+                    "SUBMITTING",
+                    "SUBMITTED",
+                ):
+                    self._pending_persist.pop(session_id, None)
+                    return False
+                if self._is_expired(self._now(), doc.get("expiresAt")):
+                    self._pending_persist.pop(session_id, None)
+                    self._cache.pop(session_id, None)
+                    return False
+                doc_to_write = copy.deepcopy(doc)
+
+            self.collection_ref.document(session_id).set(doc_to_write)
+            with self._cache_lock:
+                self._pending_persist.pop(session_id, None)
+            return True
 
     def get_session(self, session_id: str) -> dict:
         self._validate_session_id(session_id)
+        cached = self.get_cached_session(session_id)
+        if cached is not None:
+            now = self._now()
+            if not (
+                cached.get("status") == "PROCESSING"
+                and self._is_stale_processing(now, cached.get("createdAt"))
+            ):
+                return cached
+            self.flush_deferred_session(session_id)
+
         doc_ref = self.collection_ref.document(session_id)
         snapshot = doc_ref.get()
         if not snapshot.exists:
@@ -205,6 +286,9 @@ class SessionStore:
         doc = snapshot.to_dict()
         now = self._now()
         if self._is_expired(now, doc.get("expiresAt")):
+            with self._cache_lock:
+                self._cache.pop(session_id, None)
+                self._pending_persist.pop(session_id, None)
             raise SessionExpiredError(f"Session '{session_id}' has expired.")
 
         if doc.get("status") == "PROCESSING" and self._is_stale_processing(
@@ -214,13 +298,33 @@ class SessionStore:
             if recovered_doc is None:
                 raise SessionNotFoundError(f"Session '{session_id}' not found.")
             if self._is_expired(self._now(), recovered_doc.get("expiresAt")):
+                with self._cache_lock:
+                    self._cache.pop(session_id, None)
+                    self._pending_persist.pop(session_id, None)
                 raise SessionExpiredError(f"Session '{session_id}' has expired.")
-            return recovered_doc
+            doc = recovered_doc
+
+        if self._should_cache(doc):
+            with self._cache_lock:
+                existing = self._cache.get(session_id)
+                if existing is not None:
+                    existing_status = existing.get("status")
+                    doc_status = doc.get("status")
+                    if (
+                        existing_status in ("SUBMITTING", "SUBMITTED")
+                        and doc_status not in ("SUBMITTING", "SUBMITTED")
+                    ) or (
+                        existing_status == "SUBMITTED"
+                        and doc_status == "SUBMITTING"
+                    ):
+                        return copy.deepcopy(existing)
+                self._cache[session_id] = copy.deepcopy(doc)
 
         return doc
 
     def mark_ready(self, session_id: str, payload: dict, llm_meta: dict) -> dict:
         self._validate_session_id(session_id)
+        self.flush_deferred_session(session_id)
         doc_ref = self.collection_ref.document(session_id)
 
         def _mark_ready_in_txn(transaction: Any) -> dict:
@@ -243,7 +347,9 @@ class SessionStore:
             updated.update(updates)
             return updated
 
-        return self._run_transaction(_mark_ready_in_txn)
+        updated = self._run_transaction(_mark_ready_in_txn)
+        self._update_cache_if_tracked(session_id, updated)
+        return updated
 
     def mark_error(
         self,
@@ -252,6 +358,7 @@ class SessionStore:
         llm_meta: dict | None = None,
     ) -> dict:
         self._validate_session_id(session_id)
+        self.flush_deferred_session(session_id)
         doc_ref = self.collection_ref.document(session_id)
 
         def _mark_error_in_txn(transaction: Any) -> dict:
@@ -274,10 +381,22 @@ class SessionStore:
             updated.update(updates)
             return updated
 
-        return self._run_transaction(_mark_error_in_txn)
+        updated = self._run_transaction(_mark_error_in_txn)
+        self._update_cache_if_tracked(session_id, updated)
+        return updated
 
     def claim_for_submit(self, session_id: str) -> tuple[dict, str]:
         self._validate_session_id(session_id)
+        with self._cache_lock:
+            cached = self._cache.get(session_id)
+            if cached is not None and self._is_expired(
+                self._now(), cached.get("expiresAt")
+            ):
+                self._cache.pop(session_id, None)
+                self._pending_persist.pop(session_id, None)
+                raise SessionExpiredError(f"Session '{session_id}' has expired.")
+
+        self.flush_deferred_session(session_id)
         doc_ref = self.collection_ref.document(session_id)
 
         def _claim_in_txn(transaction: Any) -> tuple[dict, str]:
@@ -309,20 +428,36 @@ class SessionStore:
             updated["status"] = "SUBMITTING"
             return updated, prev_status
 
-        return self._run_transaction(_claim_in_txn)
+        try:
+            updated, prev_status = self._run_transaction(_claim_in_txn)
+        except SessionExpiredError:
+            with self._cache_lock:
+                self._cache.pop(session_id, None)
+                self._pending_persist.pop(session_id, None)
+            raise
+
+        self._update_cache_if_tracked(session_id, updated)
+        return updated, prev_status
 
     def revert_submit_claim(self, session_id: str, prev_status: str) -> None:
         self._validate_session_id(session_id)
         doc_ref = self.collection_ref.document(session_id)
 
-        def _revert_in_txn(transaction: Any) -> None:
+        def _revert_in_txn(transaction: Any) -> dict | None:
             snapshot = doc_ref.get(transaction=transaction)
             if not snapshot.exists:
-                return
-            if snapshot.to_dict().get("status") == "SUBMITTING":
+                return None
+            doc = snapshot.to_dict()
+            if doc.get("status") == "SUBMITTING":
                 transaction.update(doc_ref, {"status": prev_status})
+                reverted = copy.deepcopy(doc)
+                reverted["status"] = prev_status
+                return reverted
+            return None
 
-        self._run_transaction(_revert_in_txn)
+        reverted = self._run_transaction(_revert_in_txn)
+        if reverted is not None:
+            self._update_cache_if_tracked(session_id, reverted)
 
     def mark_submitted(
         self,
@@ -331,6 +466,7 @@ class SessionStore:
         warning: str | None = None,
     ) -> dict:
         self._validate_session_id(session_id)
+        self.flush_deferred_session(session_id)
         doc_ref = self.collection_ref.document(session_id)
         snapshot = doc_ref.get()
         if not snapshot.exists:
@@ -347,6 +483,9 @@ class SessionStore:
             updates["warning"] = warning
         doc_ref.update(updates)
         doc.update(updates)
+        with self._cache_lock:
+            self._pending_persist.pop(session_id, None)
+        self._update_cache_if_tracked(session_id, doc)
         return doc
 
     def cleanup_expired_and_stale(self) -> tuple[int, int]:
@@ -375,10 +514,29 @@ class SessionStore:
             if created_at is not None and _normalize_dt(created_at) < expired_cutoff:
                 continue
             if self._is_stale_processing(now, created_at):
-                _, recovered = self._recover_stale_processing_txn(
+                recovered_doc, recovered = self._recover_stale_processing_txn(
                     doc_snap.reference, now=now
                 )
                 if recovered:
                     recovered_count += 1
+                    if recovered_doc is not None:
+                        self._update_cache_if_tracked(doc_snap.id, recovered_doc)
+
+        with self._cache_lock:
+            for sid, doc in list(self._cache.items()):
+                if sid in deleted_ids or self._is_expired(now, doc.get("expiresAt")):
+                    self._cache.pop(sid, None)
+                    self._pending_persist.pop(sid, None)
+            for sid, doc in list(self._pending_persist.items()):
+                if sid in deleted_ids or self._is_expired(now, doc.get("expiresAt")):
+                    self._pending_persist.pop(sid, None)
+                    self._cache.pop(sid, None)
+            for sid, lock in list(self._flush_locks.items()):
+                if (
+                    sid not in self._cache
+                    and sid not in self._pending_persist
+                    and not lock.locked()
+                ):
+                    self._flush_locks.pop(sid, None)
 
         return deleted_count, recovered_count

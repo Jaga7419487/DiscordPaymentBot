@@ -87,6 +87,7 @@ class BatchMetadata:
     user_discord_map: Mapping[str, str | None] | None = None
     main_payment_channel_id: int | None = None
     group_payment_channel_ids: tuple[int, ...] = ()
+    embed_files: tuple[tuple[str, bytes], ...] = ()
 
 
 @dataclass

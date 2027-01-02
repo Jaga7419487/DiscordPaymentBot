@@ -15,6 +15,7 @@ from payment.models import PaymentDraft
 from payment.parsing import IMAGE_EXTENSIONS, find_first_image_attachment
 from payment.pipeline import PaymentPipeline
 from session_service import (
+    create_quick_web_session,
     create_receipt_session,
     default_event_bus,
     get_default_store,
@@ -41,6 +42,7 @@ __all__ = [
     "link_user",
     "unlink_user",
     "start_receipt_image_flow",
+    "start_quick_web_flow",
     "payment_system",
     "natural_language_payment",
 ]
@@ -466,6 +468,67 @@ async def start_receipt_image_flow(
             event_bus=default_event_bus,
             fallback_currency=default_ledger.base_currency,
         )
+    )
+
+
+async def start_quick_web_flow(
+    ctx: Any,
+    *,
+    guild_state: GuildState,
+    default_ledger: PaymentLedger,
+    users: list[str] | None = None,
+) -> None:
+    """Create a zero-wait READY quick-web payment session and reply immediately with its /pay URL."""
+    public_url = (APP_PUBLIC_URL or "").strip().rstrip("/")
+    if not public_url:
+        await ctx.reply(
+            B("Web payment UI is not configured: APP_PUBLIC_URL is not set.")
+        )
+        return
+
+    valid_users = list(users) if users is not None else list(default_ledger.users)
+    if not valid_users:
+        await ctx.reply(
+            B(
+                "No registered users in this ledger yet. "
+                "Run !create <name> [@user] in the main payment channel first."
+            )
+        )
+        return
+
+    scopes = guild_state.build_scopes_for_discord_user(ctx.author.id)
+    mapped_name = get_mapped_name(ctx.author.id, guild_state.users)
+    default_payer = mapped_name if mapped_name in valid_users else None
+
+    discord_info = {
+        "userId": str(ctx.author.id),
+        "userName": ctx.author.name,
+        "channelId": str(ctx.channel.id),
+        "messageId": str(ctx.message.id),
+    }
+
+    store = get_default_store()
+    doc = create_quick_web_session(
+        store,
+        discord_info=discord_info,
+        users=valid_users,
+        default_payer=default_payer,
+        guild_id=guild_state.guild_id,
+        default_ledger_id=default_ledger.ledger_id,
+        scopes=scopes,
+    )
+    session_id = doc["sessionId"]
+    session_url = f"{public_url}/pay/{session_id}"
+
+    group_note = (
+        f" (Group: **{default_ledger.name}** · {default_ledger.base_currency})"
+        if not default_ledger.is_main
+        else ""
+    )
+    await ctx.reply(
+        f"💳 Payment form ready{group_note}! Open this link to enter:\n"
+        f"{session_url}\n"
+        f"-# This link expires in 2 hours."
     )
 
 

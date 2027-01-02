@@ -391,11 +391,13 @@ BOT_INFO_SECTIONS: tuple[tuple[str, str], ...] = (
         "Payment",
         "\n".join(
             [
+                "- `@bot`: Open the instant web payment UI (multi-entry `Owe` / `Pay back` + optional receipt scan).",
+                "- `@bot` + image: Parse a receipt with AI and open the web splitter.",
+                "- `@bot <free text>` (or reply `@bot` to a text/voice message): Parse natural-language payments with AI and preview before confirming.",
+                "- Voice Message (in a payment channel): Auto-parse spoken payments and preview before confirming.",
                 "- `!pm [-g group]`: Open the interactive payment UI (with group switcher).",
                 "- `!pm [-g group] [title]` + image: Parse a receipt with AI and open the web splitter.",
                 "- `!pm [-g group] [note]` + audio: Parse an audio clip with AI and preview before confirming.",
-                "- `@bot <free text>` (or reply `@bot` to a text/voice message): Parse natural-language payments with AI and preview before confirming.",
-                "- Voice Message (in a payment channel): Auto-parse spoken payments and preview before confirming.",
                 "- `!pm [-g group] <payers> <owe|payback|pay|paid> <payee> <amount> [-CUR] [sc] [reason]`: Record a payment directly.",
             ]
         ),

@@ -131,15 +131,66 @@ def format_confirmation(
     applied: Sequence[AppliedPayment],
     *,
     user_discord_map: Mapping[str, str | None] | None = None,
+    max_chars: int = 4096,
 ) -> str:
     """Format the Discord confirmation text for one or more applied payments."""
     if not applied:
         return ""
+    limit = max(0, max_chars)
     mentions = _build_mentions(applied, user_discord_map=user_discord_map)
     if len(applied) == 1:
         item = applied[0]
-        return f"`{item.log_content}`{mentions}\n-# Updated records:\n{item.update}"
+        full_text = f"`{item.log_content}`{mentions}\n-# Updated records:\n{item.update}"
+        if len(full_text) <= limit:
+            return full_text
+        body = f"`{item.log_content}`\n-# Updated records:\n{item.update}"
+        budget = limit - len(mentions)
+        if budget > 3:
+            return body[: budget - 3] + "..." + mentions
+        if budget > 0:
+            return body[:budget] + mentions
+        return mentions[:limit]
+
     update_blocks = [
         f"`{item.log_content}`\n-# Updated:\n{item.update}" for item in applied
     ]
-    return "\n\n".join(update_blocks) + mentions
+    full_text = "\n\n".join(update_blocks) + mentions
+    if len(full_text) <= limit:
+        return full_text
+
+    def _truncation_suffix(remaining: int) -> str:
+        return (
+            f"\n\n-# ... and {remaining} more record(s) "
+            "(see !history for full details)"
+        )
+
+    total = len(update_blocks)
+    kept: list[str] = []
+    kept_len = 0
+    for idx, block in enumerate(update_blocks):
+        remaining = total - (idx + 1)
+        if remaining == 0:
+            break
+        suffix = _truncation_suffix(remaining)
+        added_len = len(block) + (2 if kept else 0)
+        if kept_len + added_len + len(suffix) + len(mentions) <= limit:
+            kept.append(block)
+            kept_len += added_len
+        else:
+            break
+
+    if kept:
+        suffix = _truncation_suffix(total - len(kept))
+        return "\n\n".join(kept) + suffix + mentions
+
+    suffix = _truncation_suffix(total - 1)
+    tail = suffix + mentions
+    budget = limit - len(tail)
+    if budget > 3:
+        return update_blocks[0][: budget - 3] + "..." + tail
+    if budget > 0:
+        return update_blocks[0][:budget] + tail
+    if len(mentions) <= limit:
+        avail = limit - len(mentions)
+        return suffix.lstrip("\n")[:avail] + mentions
+    return mentions[:limit]

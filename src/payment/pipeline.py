@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 import inspect
+import io
 from typing import Any, Literal
 
 import discord
@@ -68,6 +69,15 @@ async def _get_or_fetch_channel(bot: Any, channel_id: int) -> Any:
     if channel is None and hasattr(bot, "fetch_channel"):
         channel = await bot.fetch_channel(channel_id)
     return channel
+
+
+def _build_discord_files(
+    embed_files: Sequence[tuple[str, bytes]],
+) -> list[discord.File]:
+    """Build fresh discord.File instances with reset BytesIO buffers for each send attempt."""
+    return [
+        discord.File(io.BytesIO(data), filename=name) for name, data in embed_files
+    ]
 
 
 class _PaymentOpsLedgerAdapter:
@@ -336,6 +346,7 @@ class PaymentPipeline:
         on_applied: Callable[[], None] | None = None,
         on_warnings: Callable[[list[str]], Awaitable[None]] | None = None,
         undo_validator: Callable[[str | None, str, Sequence[str]], Any] | None = None,
+        background_audit_log: bool = False,
     ) -> ExecutionResult:
         """Apply a batch of prepared payments, log them, post confirmation, and watch UndoView."""
         if edit_message is None and reply_to is None:
@@ -441,11 +452,12 @@ class PaymentPipeline:
             )
             if getattr(undo_view, "embed_text", None) is not None:
                 undo_view.embed_text.title = undo_title
-        if (
-            meta.embed_image_url
-            and getattr(undo_view, "embed_text", None) is not None
-        ):
-            undo_view.embed_text.set_image(url=meta.embed_image_url)
+        embed_text = getattr(undo_view, "embed_text", None)
+        if embed_text is not None:
+            if meta.embed_image_url:
+                embed_text.set_image(url=meta.embed_image_url)
+            elif meta.embed_files:
+                embed_text.set_image(url=f"attachment://{meta.embed_files[0][0]}")
 
         # Step 4: Deliver confirmation message.
         if edit_message is not None:
@@ -463,20 +475,59 @@ class PaymentPipeline:
                 if channel is None:
                     raise RuntimeError(f"Discord channel {channel_id} not found.")
 
-                sent_msg = None
+                orig_msg = None
                 if message_id is not None:
                     try:
                         orig_msg = await channel.fetch_message(message_id)
-                        sent_msg = await orig_msg.reply(
-                            view=undo_view, embed=undo_view.embed_text
-                        )
                     except (discord.NotFound, discord.HTTPException):
-                        sent_msg = None
+                        orig_msg = None
 
-                if sent_msg is None:
-                    sent_msg = await channel.send(
-                        view=undo_view, embed=undo_view.embed_text
-                    )
+                async def _deliver_reply_or_send(*, attach_files: bool) -> Any:
+                    sent = None
+                    if orig_msg is not None:
+                        try:
+                            if attach_files:
+                                sent = await orig_msg.reply(
+                                    view=undo_view,
+                                    embed=undo_view.embed_text,
+                                    files=_build_discord_files(meta.embed_files),
+                                )
+                            else:
+                                sent = await orig_msg.reply(
+                                    view=undo_view, embed=undo_view.embed_text
+                                )
+                        except (discord.NotFound, discord.HTTPException):
+                            sent = None
+
+                    if sent is None:
+                        if attach_files:
+                            sent = await channel.send(
+                                view=undo_view,
+                                embed=undo_view.embed_text,
+                                files=_build_discord_files(meta.embed_files),
+                            )
+                        else:
+                            sent = await channel.send(
+                                view=undo_view, embed=undo_view.embed_text
+                            )
+                    return sent
+
+                if meta.embed_files:
+                    try:
+                        sent_msg = await _deliver_reply_or_send(attach_files=True)
+                    except discord.HTTPException:
+                        logger.warning(
+                            "Failed to attach receipt photo(s) to Discord confirmation; retrying without files",
+                            exc_info=True,
+                        )
+                        if embed_text is not None and not meta.embed_image_url:
+                            embed_text.set_image(url=None)
+                        sent_msg = await _deliver_reply_or_send(attach_files=False)
+                        warnings.append(
+                            "Balances were recorded, but attaching receipt photo(s) to Discord failed."
+                        )
+                else:
+                    sent_msg = await _deliver_reply_or_send(attach_files=False)
 
                 undo_view.message = sent_msg
                 effective_channel_label = channel_to_text(
@@ -500,19 +551,40 @@ class PaymentPipeline:
         # Step 5: Post audit lines to meta.log_channel_id (fault-isolated) and notify warnings.
         log_channel = None
         if meta.log_channel_id is not None:
-            try:
-                log_channel = await _get_or_fetch_channel(bot, meta.log_channel_id)
-                if log_channel is not None:
-                    for item in applied:
-                        await log_channel.send(item.log_content)
-            except Exception:
-                logger.exception(
-                    "Failed to post audit logs to Discord log channel %s",
-                    meta.log_channel_id,
-                )
-                warnings.append(
-                    "Balances were recorded, but sending audit logs to the Discord log channel failed."
-                )
+            if background_audit_log:
+                audit_items = tuple(applied)
+
+                async def _post_background_audit_logs() -> None:
+                    nonlocal log_channel
+                    try:
+                        resolved_channel = await _get_or_fetch_channel(
+                            bot, meta.log_channel_id
+                        )
+                        log_channel = resolved_channel
+                        if resolved_channel is not None:
+                            for item in audit_items:
+                                await resolved_channel.send(item.log_content)
+                    except Exception:
+                        logger.exception(
+                            "Failed to post audit logs to Discord log channel %s",
+                            meta.log_channel_id,
+                        )
+
+                self._get_task_tracker()(_post_background_audit_logs())
+            else:
+                try:
+                    log_channel = await _get_or_fetch_channel(bot, meta.log_channel_id)
+                    if log_channel is not None:
+                        for item in applied:
+                            await log_channel.send(item.log_content)
+                except Exception:
+                    logger.exception(
+                        "Failed to post audit logs to Discord log channel %s",
+                        meta.log_channel_id,
+                    )
+                    warnings.append(
+                        "Balances were recorded, but sending audit logs to the Discord log channel failed."
+                    )
 
         deduped_warnings = list(dict.fromkeys(warnings))
         if deduped_warnings and on_warnings is not None:

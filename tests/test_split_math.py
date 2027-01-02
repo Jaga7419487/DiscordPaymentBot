@@ -3,7 +3,18 @@ import sys
 
 import pytest
 
-from split_math import DebtorShare, SplitResult, SplitValidationError, compute_split
+from split_math import (
+    DebtorShare,
+    DirectPaymentResult,
+    PaybackResult,
+    SplitResult,
+    SplitValidationError,
+    compute_direct_payment,
+    compute_payback,
+    compute_split,
+    evaluate_amount_expression,
+    normalize_split_items,
+)
 
 USERS = ["jaga", "larry", "741", "sdr"]
 CURRENCIES = {
@@ -375,3 +386,210 @@ def test_split_math_does_not_import_firebase_manager():
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_evaluate_amount_expression_valid_and_fullwidth():
+    import math
+
+    assert evaluate_amount_expression("120+35") == 155.0
+    assert evaluate_amount_expression("300/2 - 10*3") == 120.0
+    assert evaluate_amount_expression("（100+20）/2") == 60.0
+    assert evaluate_amount_expression("  -12.5 + 2.5 ") == -10.0
+    assert evaluate_amount_expression(42.5) == 42.5
+    assert evaluate_amount_expression(42) == 42.0
+    assert evaluate_amount_expression(".5 + .5") == 1.0
+    assert evaluate_amount_expression("+10 * -2") == -20.0
+    assert evaluate_amount_expression("--5") == 5.0
+    assert evaluate_amount_expression("(" * 16 + "1" + ")" * 16) == 1.0
+    zero_res = evaluate_amount_expression("-0")
+    assert zero_res == 0.0
+    assert math.copysign(1.0, zero_res) == 1.0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        "   ",
+        "10/(5-5)",
+        "10 / 0.0000000000001",
+        "((1+2)",
+        "1+2)",
+        "()",
+        "1.2.3",
+        ".",
+        "1.",
+        "1 2",
+        "(1+2)(3+4)",
+        "abc",
+        "1e3",
+        "1e309",
+        "1**2",
+        "1+" * 35 + "1",
+        "1+" * 32 + "1",
+        "(" * 17 + "1" + ")" * 17,
+        "(" * 20 + "1" + ")" * 20,
+        "1" + "+1" * 60,
+        "1" * 101,
+        "²",
+        True,
+        False,
+        None,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        10**400,
+        -(10**400),
+    ],
+)
+def test_evaluate_amount_expression_rejects_invalid(bad):
+    with pytest.raises(SplitValidationError):
+        evaluate_amount_expression(bad)
+
+
+def test_normalize_split_items_evaluates_strings_and_preserves_numbers():
+    raw_items = [
+        {"name": "Ramen", "price": "100+20", "owners": ["jaga", "larry"]},
+        {"name": "Gyoza", "price": "（60+40）/2", "owners": ["larry"]},
+        {"name": "Drink", "price": 30, "owners": ["741"]},
+        {"name": "Coupon", "price": -10.5, "owners": ["larry"]},
+    ]
+    normalized = normalize_split_items(raw_items)
+    assert normalized == [
+        {"name": "Ramen", "price": 120.0, "owners": ["jaga", "larry"]},
+        {"name": "Gyoza", "price": 50.0, "owners": ["larry"]},
+        {"name": "Drink", "price": 30, "owners": ["741"]},
+        {"name": "Coupon", "price": -10.5, "owners": ["larry"]},
+    ]
+    # Does not mutate input dicts
+    assert raw_items[0]["price"] == "100+20"
+
+    split = compute_split(
+        payer="jaga",
+        currency="HKD",
+        service_charge=False,
+        items=normalized,
+        valid_users=USERS,
+        supported_currencies=CURRENCIES,
+    )
+    assert split.records == [
+        DebtorShare(debtor="741", amount=30.0),
+        DebtorShare(debtor="larry", amount=99.5),
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_items",
+    [
+        "not-a-list",
+        ["not-a-dict"],
+        [{"name": "Bad expr", "price": "10/0", "owners": ["larry"]}],
+        [{"name": "Empty expr", "price": "", "owners": ["larry"]}],
+        [{"name": "Bool price", "price": True, "owners": ["larry"]}],
+        [{"name": "None price", "price": None, "owners": ["larry"]}],
+        [{"name": "NaN price", "price": float("nan"), "owners": ["larry"]}],
+        [{"name": "Inf price", "price": float("inf"), "owners": ["larry"]}],
+        [{"name": "Oversized int price", "price": 10**400, "owners": ["larry"]}],
+    ],
+)
+def test_normalize_split_items_rejects_invalid(bad_items):
+    with pytest.raises(SplitValidationError):
+        normalize_split_items(bad_items)
+
+
+def test_compute_payback_valid_sc_fx_and_dedup():
+    res = compute_payback(
+        payers=["larry", "741", "larry"],
+        payee="jaga",
+        amount="100+50",
+        currency="JPY",
+        service_charge=True,
+        valid_users=USERS,
+        supported_currencies=CURRENCIES,
+        unified_currency="HKD",
+        exchange_rate=0.05,
+        round_dp=3,
+    )
+    assert isinstance(res, PaybackResult)
+    assert res.payers == ["larry", "741"]
+    assert res.payee == "jaga"
+    assert res.currency == "JPY"
+    assert res.service_charge is True
+    assert res.exchange_rate == 0.05
+    assert res.amount == 8.25  # 150 * 1.1 * 0.05
+
+    unified = compute_payback(
+        payers=["larry"],
+        payee="jaga",
+        amount=50,
+        currency="hkd",
+        service_charge=False,
+        valid_users=USERS,
+        supported_currencies=CURRENCIES,
+        unified_currency="HKD",
+        exchange_rate=7.8,
+        round_dp=3,
+    )
+    assert unified.currency == "HKD"
+    assert unified.exchange_rate == 1.0
+    assert unified.amount == 50.0
+
+
+def test_compute_payback_rejects_self_payback_and_non_positive():
+    with pytest.raises(SplitValidationError):
+        compute_payback(["jaga"], "jaga", 50, "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry", "jaga"], "jaga", 50, "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", "-10", "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", "50-50", "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback([], "jaga", 50, "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback("larry", "jaga", 50, "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["ghost"], "jaga", 50, "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "ghost", 50, "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", 50, "XYZ", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", 50, "USD", False, USERS, CURRENCIES, exchange_rate=0)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", 50, "USD", False, USERS, CURRENCIES, exchange_rate=10**400)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", 10**400, "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", "abc", "HKD", False, USERS, CURRENCIES)
+    with pytest.raises(SplitValidationError):
+        compute_payback(["larry"], "jaga", 0.0001, "HKD", False, USERS, CURRENCIES, round_dp=3)
+
+
+def test_compute_direct_payment_owe_and_payback():
+    owe_res = compute_direct_payment(
+        payers=["larry", "741", "larry"],
+        payee="jaga",
+        amount="100*0.85",
+        currency="HKD",
+        service_charge=True,
+        valid_users=USERS,
+        supported_currencies=CURRENCIES,
+        operation="owe",
+    )
+    assert isinstance(owe_res, DirectPaymentResult)
+    assert owe_res.operation == "owe"
+    assert owe_res.payers == ["larry", "741"]
+    assert owe_res.payee == "jaga"
+    assert owe_res.amount == 93.5  # 85 * 1.1
+
+    with pytest.raises(SplitValidationError, match="cannot owe themselves"):
+        compute_direct_payment(
+            ["jaga"], "jaga", 10, "HKD", False, USERS, CURRENCIES, operation="owe"
+        )
+    with pytest.raises(SplitValidationError, match="Unsupported payment operation"):
+        compute_direct_payment(
+            ["larry"], "jaga", 10, "HKD", False, USERS, CURRENCIES, operation="split"
+        )
+
+

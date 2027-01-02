@@ -14,8 +14,15 @@ import discord
 import pytest
 
 from constants import LOG_CHANNEL_ID, PAYMENT_CHANNEL_ID, TIMEZONE
+from payment.formatting import format_confirmation
 from payment.ledger import PaymentLedger
-from payment.models import AcquireResult, BatchMetadata, PaymentDraft, PreparedPayment
+from payment.models import (
+    AcquireResult,
+    AppliedPayment,
+    BatchMetadata,
+    PaymentDraft,
+    PreparedPayment,
+)
 from payment.pipeline import PaymentPipeline
 from payment.sources import TextSource, UISource
 from utils import B
@@ -1959,5 +1966,411 @@ def test_input_view_normalizes_currency_argument():
         assert view_blank.currency == "SGD"
 
     asyncio.run(_run())
+
+
+def test_format_confirmation_truncates_over_4096_preserving_mentions():
+    user_map = {"jaga": "111", "larry": "222", "741": "333"}
+
+    # Short batches (single and multi) remain byte-for-byte identical
+    a1 = AppliedPayment(
+        None, "larry", "jaga", "owe", 50.0, "", "jaga: larry owe jaga $50.0", "-# diff1\n"
+    )
+    a2 = AppliedPayment(
+        None, "741", "jaga", "owe", 20.0, "", "jaga: 741 owe jaga $20.0", "-# diff2\n"
+    )
+    expected_single = (
+        "`jaga: larry owe jaga $50.0`\n-# <@222> <@111>\n-# Updated records:\n-# diff1\n"
+    )
+    assert format_confirmation([a1], user_discord_map=user_map) == expected_single
+    expected_multi = (
+        "`jaga: larry owe jaga $50.0`\n-# Updated:\n-# diff1\n\n\n"
+        "`jaga: 741 owe jaga $20.0`\n-# Updated:\n-# diff2\n"
+        "\n-# <@222> <@111> <@333>"
+    )
+    assert format_confirmation([a1, a2], user_discord_map=user_map) == expected_multi
+
+    # 40 long AppliedPayment blocks exceed 4096 chars -> truncated with suffix + mentions
+    long_applied = [
+        AppliedPayment(
+            draft=None,
+            payers="larry" if i % 2 == 0 else "741",
+            payees="jaga",
+            operation_text="owe",
+            actual_amount=float(i + 1),
+            reason_text=f" (item-{i:02d}-" + ("x" * 50) + ")",
+            log_content=f"jaga: larry owe jaga ${i + 1}.0 (item-{i:02d}-" + ("x" * 50) + ")",
+            update=f"-# larry: -{i * 10}.0 -> -{(i + 1) * 10}.0 | jaga: +{i * 10}.0 -> +{(i + 1) * 10}.0\n",
+        )
+        for i in range(40)
+    ]
+    text = format_confirmation(long_applied, user_discord_map=user_map)
+    assert len(text) <= 4096
+    assert text.endswith("\n-# <@222> <@111> <@333>")
+    assert "more record(s) (see !history for full details)" in text
+    assert "`jaga: larry owe jaga $1.0 (item-00-" in text
+
+    # Edge case: even 1 block exceeds max_chars budget -> hard-truncates block 1 while staying <= max_chars
+    tight = format_confirmation(long_applied[:3], user_discord_map=user_map, max_chars=140)
+    assert len(tight) <= 140
+    assert tight.endswith("\n-# <@222> <@111> <@333>")
+    assert "and 2 more record(s) (see !history for full details)" in tight
+
+    # Edge case: single oversized block exceeding max_chars still fits within max_chars
+    single_tight = format_confirmation([long_applied[0]], user_discord_map=user_map, max_chars=80)
+    assert len(single_tight) <= 80
+    assert single_tight.endswith("\n-# <@222> <@111>")
+
+
+class _FileAwareFakeMessage(FakeMessage):
+    def __init__(self, *, reply_hook=None, **kwargs):
+        super().__init__(**kwargs)
+        self._reply_hook = reply_hook
+
+    async def reply(
+        self,
+        content: Any = None,
+        *,
+        view: Any = None,
+        embed: Any = None,
+        files: Any = None,
+    ):
+        if self._reply_hook is not None:
+            self._reply_hook(content=content, view=view, embed=embed, files=files)
+        reply_msg = _FileAwareFakeMessage(
+            msg_id=self.id + 100 + len(self.replies),
+            content=str(content or ""),
+        )
+        self.replies.append(
+            {
+                "content": content,
+                "view": view,
+                "embed": embed,
+                "files": files,
+                "message": reply_msg,
+            }
+        )
+        return reply_msg
+
+
+class _FileAwareFakeChannel(FakeChannel):
+    def __init__(self, channel_id: int, *, send_hook=None, **kwargs):
+        super().__init__(channel_id, **kwargs)
+        self._send_hook = send_hook
+
+    async def send(
+        self,
+        content: Any = None,
+        *,
+        view: Any = None,
+        embed: Any = None,
+        files: Any = None,
+    ):
+        if self._send_hook is not None:
+            self._send_hook(content=content, view=view, embed=embed, files=files)
+        if self.send_error is not None:
+            raise self.send_error
+        msg = _FileAwareFakeMessage(
+            msg_id=2000 + len(self.sent),
+            content=str(content or ""),
+        )
+        self.sent.append(
+            {
+                "content": content,
+                "view": view,
+                "embed": embed,
+                "files": files,
+                "message": msg,
+            }
+        )
+        return msg
+
+
+def test_execute_batch_attaches_embed_files_and_sets_attachment_image():
+    ledger = _make_ledger()
+    log_store = FakeLogStore()
+    orig_msg = _FileAwareFakeMessage(msg_id=501)
+    payment_ch = _FileAwareFakeChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg)
+    log_ch = FakeChannel(LOG_CHANNEL_ID)
+    bot = FakeBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+
+    pipeline = PaymentPipeline(
+        ledger,
+        log_store,
+        exchange_fn=lambda cur, amt: (amt, 1.0),
+        undo_view_cls=lambda o, e, c: ScriptedUndoView(o, e, c, action="none"),
+    )
+    prepared = [
+        PreparedPayment(
+            draft=None,
+            payers="larry",
+            payees="jaga",
+            operation_text="owe",
+            actual_amount=50.0,
+            reason_text=" (dinner)",
+            log_content="jaga: larry owe jaga $50.0 (dinner)",
+        )
+    ]
+    meta = BatchMetadata(
+        author_id=635760265975169044,
+        author_name="jaga",
+        channel_label="payment",
+        command_text="web_quick_submit",
+        timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
+        log_channel_id=LOG_CHANNEL_ID,
+        channel_id=PAYMENT_CHANNEL_ID,
+        embed_files=(("r1.jpg", b"img1"), ("r2.jpg", b"img2")),
+    )
+
+    res = asyncio.run(
+        pipeline.execute_batch(
+            prepared,
+            meta,
+            bot=bot,
+            reply_to=(PAYMENT_CHANNEL_ID, orig_msg.id),
+            wait_for_undo=True,
+        )
+    )
+
+    assert res.warnings == []
+    assert len(orig_msg.replies) == 1
+    reply_call = orig_msg.replies[0]
+    files = reply_call["files"]
+    assert files is not None
+    assert len(files) == 2
+    assert all(isinstance(f, discord.File) for f in files)
+    assert [f.filename for f in files] == ["r1.jpg", "r2.jpg"]
+    assert [f.fp.read() for f in files] == [b"img1", b"img2"]
+    assert reply_call["embed"].image.url == "attachment://r1.jpg"
+
+    # Also verify fresh BytesIO buffers are built when orig_msg.reply exhausts buffers and fails
+    ledger2 = _make_ledger()
+
+    def exhaust_and_fail(*, content=None, view=None, embed=None, files=None):
+        for f in files or ():
+            f.fp.read()
+        raise discord.HTTPException(
+            SimpleNamespace(status=400, reason="Bad Request"), "Cannot reply"
+        )
+
+    orig_msg2 = _FileAwareFakeMessage(msg_id=502, reply_hook=exhaust_and_fail)
+    payment_ch2 = _FileAwareFakeChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg2)
+    bot2 = FakeBot({PAYMENT_CHANNEL_ID: payment_ch2, LOG_CHANNEL_ID: FakeChannel(LOG_CHANNEL_ID)})
+    pipeline2 = PaymentPipeline(
+        ledger2,
+        FakeLogStore(),
+        exchange_fn=lambda cur, amt: (amt, 1.0),
+        undo_view_cls=lambda o, e, c: ScriptedUndoView(o, e, c, action="none"),
+    )
+    res2 = asyncio.run(
+        pipeline2.execute_batch(
+            prepared,
+            meta,
+            bot=bot2,
+            reply_to=(PAYMENT_CHANNEL_ID, orig_msg2.id),
+            wait_for_undo=True,
+        )
+    )
+    assert res2.warnings == []
+    assert len(payment_ch2.sent) == 1
+    sent_files = payment_ch2.sent[0]["files"]
+    assert [f.filename for f in sent_files] == ["r1.jpg", "r2.jpg"]
+    assert [f.fp.read() for f in sent_files] == [b"img1", b"img2"]
+    assert payment_ch2.sent[0]["embed"].image.url == "attachment://r1.jpg"
+
+
+def test_execute_batch_embed_files_fallback_without_files_on_http_exception():
+    ledger = _make_ledger()
+    log_store = FakeLogStore()
+
+    def reject_when_files(*, content=None, view=None, embed=None, files=None):
+        if files is not None:
+            for f in files:
+                f.fp.read()
+            raise discord.HTTPException(
+                SimpleNamespace(status=413, reason="Payload Too Large"),
+                "Request entity too large",
+            )
+
+    orig_msg = _FileAwareFakeMessage(msg_id=601, reply_hook=reject_when_files)
+    payment_ch = _FileAwareFakeChannel(
+        PAYMENT_CHANNEL_ID,
+        original_message=orig_msg,
+        send_hook=reject_when_files,
+    )
+    log_ch = FakeChannel(LOG_CHANNEL_ID)
+    bot = FakeBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+
+    undo_views: list[ScriptedUndoView] = []
+
+    def make_undo_view(o, e, c):
+        v = ScriptedUndoView(o, e, c, action="none")
+        undo_views.append(v)
+        return v
+
+    pipeline = PaymentPipeline(
+        ledger,
+        log_store,
+        exchange_fn=lambda cur, amt: (amt, 1.0),
+        undo_view_cls=make_undo_view,
+    )
+    prepared = [
+        PreparedPayment(
+            draft=None,
+            payers="larry",
+            payees="jaga",
+            operation_text="owe",
+            actual_amount=50.0,
+            reason_text=" (dinner)",
+            log_content="jaga: larry owe jaga $50.0 (dinner)",
+        )
+    ]
+    meta = BatchMetadata(
+        author_id=635760265975169044,
+        author_name="jaga",
+        channel_label="payment",
+        command_text="web_quick_submit",
+        timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
+        log_channel_id=LOG_CHANNEL_ID,
+        channel_id=PAYMENT_CHANNEL_ID,
+        embed_files=(("r1.jpg", b"img1"), ("r2.jpg", b"img2")),
+    )
+
+    res = asyncio.run(
+        pipeline.execute_batch(
+            prepared,
+            meta,
+            bot=bot,
+            reply_to=(PAYMENT_CHANNEL_ID, orig_msg.id),
+            wait_for_undo=True,
+        )
+    )
+
+    # Confirmation embed + Undo view delivered via fallback without files
+    assert len(orig_msg.replies) == 1
+    assert orig_msg.replies[0]["files"] is None
+    assert orig_msg.replies[0]["view"] is undo_views[0]
+    assert orig_msg.replies[0]["embed"].image.url is None
+    assert undo_views[0].message is orig_msg.replies[0]["message"]
+
+    # Exact warning recorded and balances remain applied
+    assert res.warnings == [
+        "Balances were recorded, but attaching receipt photo(s) to Discord failed."
+    ]
+    assert ledger.records == {"jaga": 50.0, "larry": -50.0, "741": 0.0}
+
+
+def test_execute_batch_background_audit_log_schedules_task():
+    async def _run():
+        ledger = _make_ledger()
+        log_store = FakeLogStore()
+        gate = asyncio.Event()
+
+        class GatedLogChannel(FakeChannel):
+            async def send(self, content: Any = None, *, view: Any = None, embed: Any = None):
+                await gate.wait()
+                return await super().send(content, view=view, embed=embed)
+
+        orig_msg = FakeMessage(msg_id=701)
+        payment_ch = FakeChannel(PAYMENT_CHANNEL_ID, original_message=orig_msg)
+        log_ch = GatedLogChannel(LOG_CHANNEL_ID)
+        bot = FakeBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: log_ch})
+
+        scheduled_tasks: list[asyncio.Task] = []
+
+        def track_task(coro):
+            task = asyncio.create_task(coro)
+            scheduled_tasks.append(task)
+            return task
+
+        pipeline = PaymentPipeline(
+            ledger,
+            log_store,
+            exchange_fn=lambda cur, amt: (amt, 1.0),
+            undo_view_cls=lambda o, e, c: ScriptedUndoView(o, e, c, action="none"),
+            task_tracker=track_task,
+        )
+        prepared = [
+            PreparedPayment(
+                draft=None,
+                payers="larry",
+                payees="jaga",
+                operation_text="owe",
+                actual_amount=30.0,
+                reason_text=" (ramen)",
+                log_content="jaga: larry owe jaga $30.0 (ramen)",
+            ),
+            PreparedPayment(
+                draft=None,
+                payers="741",
+                payees="jaga",
+                operation_text="owe",
+                actual_amount=20.0,
+                reason_text=" (tea)",
+                log_content="jaga: 741 owe jaga $20.0 (tea)",
+            ),
+        ]
+        meta = BatchMetadata(
+            author_id=635760265975169044,
+            author_name="jaga",
+            channel_label="payment",
+            command_text="web_quick_submit",
+            timestamp=datetime(2026, 12, 26, 10, 0, 0, tzinfo=TIMEZONE),
+            log_channel_id=LOG_CHANNEL_ID,
+            channel_id=PAYMENT_CHANNEL_ID,
+        )
+
+        res = await pipeline.execute_batch(
+            prepared,
+            meta,
+            bot=bot,
+            reply_to=(PAYMENT_CHANNEL_ID, orig_msg.id),
+            wait_for_undo=True,
+            background_audit_log=True,
+        )
+
+        # execute_batch returned BEFORE log_channel.send completed
+        assert res.warnings == []
+        assert log_ch.sent == []
+        assert len(scheduled_tasks) == 1
+        assert not scheduled_tasks[0].done()
+
+        # Releasing the gate and awaiting the task sends all audit lines in order
+        gate.set()
+        await scheduled_tasks[0]
+        assert [entry["content"] for entry in log_ch.sent] == [
+            "jaga: larry owe jaga $30.0 (ramen)",
+            "jaga: 741 owe jaga $20.0 (tea)",
+        ]
+
+        # Fault isolation: failing background log_channel.send does not raise out of the task
+        failing_log_ch = FakeChannel(LOG_CHANNEL_ID, send_error=RuntimeError("discord 500"))
+        bot_fail = FakeBot({PAYMENT_CHANNEL_ID: payment_ch, LOG_CHANNEL_ID: failing_log_ch})
+        scheduled_fail: list[asyncio.Task] = []
+
+        def track_fail(coro):
+            t = asyncio.create_task(coro)
+            scheduled_fail.append(t)
+            return t
+
+        pipeline_fail = PaymentPipeline(
+            _make_ledger(),
+            FakeLogStore(),
+            exchange_fn=lambda cur, amt: (amt, 1.0),
+            undo_view_cls=lambda o, e, c: ScriptedUndoView(o, e, c, action="none"),
+            task_tracker=track_fail,
+        )
+        await pipeline_fail.execute_batch(
+            prepared[:1],
+            meta,
+            bot=bot_fail,
+            reply_to=(PAYMENT_CHANNEL_ID, orig_msg.id),
+            wait_for_undo=True,
+            background_audit_log=True,
+        )
+        assert len(scheduled_fail) == 1
+        await scheduled_fail[0]  # must not raise
+
+    asyncio.run(_run())
+
 
 
