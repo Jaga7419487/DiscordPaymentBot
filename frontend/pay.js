@@ -388,6 +388,11 @@ async function pollSessionOnce() {
       stopPolling();
       state.submitting = false;
       renderSubmittedView(session);
+    } else if (session.status === "SUBMITTING") {
+      if (state.entries.length > 0 && !dom.editorForm.hidden) {
+        recomputeAndRenderSummary();
+      }
+      startSubmittingPoll();
     } else if (session.status === "READY") {
       stopPolling();
       state.submitting = false;
@@ -1354,7 +1359,8 @@ function syncEntryHeadersAndAddButton() {
   });
 
   const atMax = state.entries.length >= MAX_BATCH_ENTRIES;
-  dom.addEntryBtn.disabled = state.submitting || atMax;
+  const isBusy = state.submitting || state.session?.status === "SUBMITTING";
+  dom.addEntryBtn.disabled = isBusy || atMax;
   dom.addEntryBtn.textContent = atMax
     ? `Maximum ${MAX_BATCH_ENTRIES} payments reached`
     : "+ Add payment";
@@ -1410,12 +1416,13 @@ function buildEntryCard(entry) {
   const headerActions = document.createElement("div");
   headerActions.className = "entry-header-actions";
 
-  // Hidden accessible file input per entry
+  // Hidden file input per entry (triggered by receiptUploadBtn / receiptReplaceBtn)
   const fileInput = document.createElement("input");
   fileInput.type = "file";
   fileInput.accept = "image/*";
-  fileInput.className = "visually-hidden";
-  fileInput.setAttribute("aria-label", "Select receipt image");
+  fileInput.hidden = true;
+  fileInput.tabIndex = -1;
+  fileInput.setAttribute("aria-hidden", "true");
   fileInput.addEventListener("change", () => {
     const file = fileInput.files?.[0];
     fileInput.value = "";
@@ -1966,7 +1973,9 @@ function syncEntryPhotoControls(entry) {
   if (!ref) {
     return;
   }
-  if (entry.type !== "owe") {
+  const isOwe = entry.type === "owe";
+  ref.fileInput.disabled = !isOwe;
+  if (!isOwe) {
     ref.receiptUploadBtn.hidden = true;
     ref.receiptPhotoControls.hidden = true;
     return;
@@ -2959,7 +2968,7 @@ function showSubmitError(message) {
 }
 
 async function handleSubmitBatch() {
-  if (state.submitting) {
+  if (state.submitting || state.session?.status === "SUBMITTING") {
     return;
   }
 
