@@ -306,6 +306,18 @@ class SessionStore:
 
         if self._should_cache(doc):
             with self._cache_lock:
+                existing = self._cache.get(session_id)
+                if existing is not None:
+                    existing_status = existing.get("status")
+                    doc_status = doc.get("status")
+                    if (
+                        existing_status in ("SUBMITTING", "SUBMITTED")
+                        and doc_status not in ("SUBMITTING", "SUBMITTED")
+                    ) or (
+                        existing_status == "SUBMITTED"
+                        and doc_status == "SUBMITTING"
+                    ):
+                        return copy.deepcopy(existing)
                 self._cache[session_id] = copy.deepcopy(doc)
 
         return doc

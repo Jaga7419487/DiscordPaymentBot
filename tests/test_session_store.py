@@ -840,3 +840,77 @@ def test_concurrent_flush_and_claim_for_submit_never_races_or_overwrites():
     assert store.get_cached_session("qw-concurrent")["status"] == "SUBMITTING"
 
 
+@pytest.mark.parametrize(
+    ("initial_firestore_status", "concurrent_transition"),
+    [
+        ("READY", "SUBMITTING"),
+        ("READY", "SUBMITTED"),
+        ("SUBMITTING", "SUBMITTED"),
+    ],
+)
+def test_cold_cache_get_session_does_not_overwrite_submitting_or_submitted(
+    initial_firestore_status, concurrent_transition
+):
+    import threading
+
+    store, collection, _ = _make_store()
+    # Create flushed quick_web session, then clear _cache to simulate a cold cache after restart
+    _create_quick_web_sample(store, "qw-cold", defer_persist=False)
+    if initial_firestore_status == "SUBMITTING":
+        store.claim_for_submit("qw-cold")
+    store._cache.clear()
+
+    entered_get = threading.Event()
+    release_get = threading.Event()
+    original_document = collection.document
+
+    class SlowNonTxnGetDocRef:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get(self, transaction=None):
+            snap = self._inner.get(transaction=transaction)
+            # Pause only the cold-cache non-transactional get_session() read after snapshot is taken
+            if transaction is None and not entered_get.is_set():
+                entered_get.set()
+                assert release_get.wait(timeout=2.0)
+            return snap
+
+    collection.document = lambda doc_id: SlowNonTxnGetDocRef(original_document(doc_id))
+
+    get_result: list[dict] = []
+    errors: list[Exception] = []
+
+    def run_cold_get():
+        try:
+            get_result.append(store.get_session("qw-cold"))
+        except Exception as exc:
+            errors.append(exc)
+
+    t_get = threading.Thread(target=run_cold_get)
+    t_get.start()
+    assert entered_get.wait(timeout=2.0)
+
+    # While get_session()'s stale Firestore read is in flight, transition session concurrently
+    if initial_firestore_status == "READY":
+        store.claim_for_submit("qw-cold")
+    if concurrent_transition == "SUBMITTED":
+        store.mark_submitted("qw-cold", submitted_result={"mode": "quick_web", "entries": []})
+
+    assert store.get_cached_session("qw-cold")["status"] == concurrent_transition
+
+    # Allow stale cold-cache get_session() to finish
+    release_get.set()
+    t_get.join(timeout=2.0)
+
+    assert errors == []
+    assert len(get_result) == 1
+    assert get_result[0]["status"] == concurrent_transition
+    assert store.get_cached_session("qw-cold")["status"] == concurrent_transition
+    assert store.get_session("qw-cold")["status"] == concurrent_transition
+
+
+
